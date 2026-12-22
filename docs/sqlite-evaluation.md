@@ -85,6 +85,8 @@ A はこの契約を満たす前提ではない。A の違反は #24 の結果�
 - 試行ごとに次を記録する: CPU の型番とコア数、メモリ量、カーネル、ディストリビューション、
   filesystem と mount options、ストレージの種類（SSD / HDD / SD / eMMC / 仮想ディスク）、
   仮想化の有無、rustc の版、ビルド profile、バイナリの commit、SQLite の版と compile options。
+- `nobarrier` のように同期を弱める mount option がある環境では、書き込みを伴う操作の時間を比較に
+  使わない（`fsync` の費用が実機と違う）。
 - バイナリは全構成とも `cargo build --locked --release` で、同じ toolchain からビルドする。
 - メモリは「制限なし」と「cgroup の `memory.max` = 256MiB」の 2 条件。
 - 共有ホストの仮想マシンで測った値は、絶対値を実機の性能として扱わず、同じ日に同じホストで
