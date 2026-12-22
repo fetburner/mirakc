@@ -1753,6 +1753,14 @@ async fn test_update_schedules_by_epg_services() {
     let result = manager.add_schedule(schedule);
     assert_matches!(result, Ok(()));
 
+    // Both services are listed once before one of them is removed.
+    let services = indexmap! {
+        (0, 1).into() => service!((0, 1), "sv", channel_gr!("ch", "ch")),
+        (0, 2).into() => service!((0, 2), "sv", channel_gr!("ch", "ch")),
+    };
+    manager.update_schedules_by_epg_services(&services).await;
+    assert_eq!(manager.schedules.len(), 2);
+
     let services = indexmap! {
         (0, 1).into() => service!((0, 1), "test", channel_gr!("gr", "1")),
     };
@@ -1764,6 +1772,45 @@ async fn test_update_schedules_by_epg_services() {
 
     let changed = manager.update_schedules_by_epg_services(&services).await;
     assert!(!changed);
+}
+
+// The EPG has no service yet when it starts without the cache, and the first scan may fail for
+// some of the channels.  Schedules must not be regarded as removed in these cases.
+#[test(tokio::test)]
+async fn test_update_schedules_by_epg_services_not_listed_yet() {
+    let now = Jst::now();
+
+    let temp_dir = TempDir::new().unwrap();
+    let config = config_for_test(temp_dir.path());
+
+    let mut manager = recording_manager!(config);
+    let mut mock = MockRecordingFailedValidator::new();
+    mock.expect_emit().never();
+    manager.recording_failed.register(Emitter::new(mock));
+
+    for (nid, sid) in [(0, 1), (0, 2)] {
+        let schedule = recording_schedule!(
+            RecordingScheduleState::Scheduled,
+            program!((nid, sid, 1), now),
+            service!((nid, sid), "sv", channel_gr!("ch", "ch")),
+            recording_options!(format!("{sid}.m2ts"), 0)
+        );
+        assert_matches!(manager.add_schedule(schedule), Ok(()));
+    }
+
+    let changed = manager
+        .update_schedules_by_epg_services(&Default::default())
+        .await;
+    assert!(!changed);
+    assert_eq!(manager.schedules.len(), 2);
+
+    // The second service is missing.
+    let services = indexmap! {
+        (0, 1).into() => service!((0, 1), "sv", channel_gr!("ch", "ch")),
+    };
+    let changed = manager.update_schedules_by_epg_services(&services).await;
+    assert!(!changed);
+    assert_eq!(manager.schedules.len(), 2);
 }
 
 #[test(tokio::test)]
