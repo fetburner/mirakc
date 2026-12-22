@@ -308,6 +308,12 @@ def environment(args, workdir):
     }
 
 
+def sqlite_version(log):
+    """The version that the binary logs at startup, or None for a binary without SQLite."""
+    match = re.search(r"sqlite\.version\S*?=(?:\x1b\[[0-9;]*m)*([\d.]+)", read_text(log, ""))
+    return match and match[1]
+
+
 # recording of results
 
 
@@ -763,6 +769,9 @@ def main():
             for trial in range(args.startup_trials):
                 startup_trial(args, root, results, run, trial)
             api_run(args, root, results, run)
+            if run == 0:
+                env["sqlite_version"] = sqlite_version(workdir / "mirakc.log")
+                (out / "env.json").write_text(json.dumps(env, indent=2) + "\n")
             print(f"run {run + 1}/{args.runs} done", file=sys.stderr)
         if args.syscalls:
             if shutil.which("strace"):
