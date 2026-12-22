@@ -161,3 +161,55 @@ $ python3 bench/harness/recording.py --binary target/release/mirakc --label A \
 ```console
 $ python3 -m unittest discover -s bench/harness
 ```
+
+## 障害注入と契約検査
+
+`bench/harness/faults.py` は、保存の失敗とプロセスの強制終了を `strace` で注入し、
+[評価計画](../docs/sqlite-evaluation.md) の「操作ごとの契約」が守られるかを調べる
+（[#24](https://github.com/fetburner/mirakc/issues/24)）。Linux で、`strace` と、動いている
+プロセスに attach する権限（root か ptrace の許可）が要る。
+
+```console
+$ python3 bench/harness/faults.py --binary target/release/mirakc --label A
+$ python3 bench/harness/faults.py --list
+$ python3 bench/harness/faults.py --binary target/release/mirakc --label A \
+    --scenario 'record-stop/fsync-eio' --scenario 'schedule-kill/*' --verbose
+```
+
+シナリオごとに fixture とプロセスを作り直す。出力は `--out`（既定は `bench/results/adhoc/`）の
+`summary.md`（合否表）、`results.jsonl`、`env.json` と、合格でなかったシナリオの mirakc のログ。
+終了コードは、すべて契約どおりなら 0、契約違反があれば 1、判定できないシナリオがあれば 2。
+何も注入できなかったシナリオは、合格ではなく判定不能にする。
+
+| 合否 | 意味 |
+|------|------|
+| 契約どおり | 応答、イベント、API、再起動後の状態が契約のとおり。API から直せる状態を含む |
+| 契約違反 | 契約と違う点がある。内容は `details` に書く |
+| 判定不能 | シナリオを最後まで実行できなかった |
+
+| シナリオ | 内容 |
+|----------|------|
+| `schedule/*`、`schedule-kill/*` | 予約の追加、個別削除、全件削除、タグ削除、履歴削除の保存の失敗と強制終了 |
+| `record-start/*`、`record-start-kill/*` | 手動の録画開始 |
+| `record-stop/*`、`record-stop-kill/*` | 録画の終了 |
+| `recording-process-death` | 録画中のプロセス死（[#8](https://github.com/fetburner/mirakc/issues/8)） |
+| `record-failure/*` | 録画の失敗（[#17](https://github.com/fetburner/mirakc/issues/17)） |
+| `rescheduling` | `Rescheduling` になった予約がキューに戻る（[#12](https://github.com/fetburner/mirakc/issues/12)） |
+| `sse-reconnect` | SSE の切断と再起動の後に API で状態を取り直せる |
+| `record-remove/*`、`record-purge/*`、`record-purge-kill/*` | record の削除 |
+| `record-without-content`、`content-without-record` | 片方だけが残った状態からの起動 |
+| `sha256-remove` | SHA-256 の計算中の record の削除（[#11](https://github.com/fetburner/mirakc/issues/11)） |
+| `sha256-save/*`、`sha256-kill` | SHA-256 の反映 |
+| `epg-save/*`、`epg-save-kill/*`、`eit-garbage` | EPG の保存の失敗と強制終了、乱れた EIT |
+| `corrupt-schedules` | 読めない予約のファイルを上書きしない |
+| `sqlite-example/*` | 同じ注入方法が SQLite を使うプロセスにも使えることの小さな例（Python の `sqlite3`） |
+
+注入の方法（`inject.py`）は次のとおり。
+
+- 失敗: `write`、`fsync` / `fdatasync`、`rename`、`unlink` に `ENOSPC` か `EIO` を返させる。
+  `-P` で対象のファイルに絞る。保存前にパスがわからない新しい record は、`write` 以外を
+  プロセス全体で失敗させる。
+- 強制終了: `.new` への `write` の直前、`rename` の直前に `SIGKILL` を送る（その system call は
+  実行されない）。直後は `rename` の戻りを遅らせ、ファイルが置き換わったのを見て `SIGKILL` を送る。
+
+電源断は再現しないので、この結果から電源断への耐性は主張しない。
