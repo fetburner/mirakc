@@ -43,6 +43,27 @@ impl Sha256Calculator {
 
         Ok(format(hasher.finalize()))
     }
+
+    async fn calculate_and_emit(&mut self, msg: CalculateSha256) {
+        match self.calculate(&msg.content_path).await {
+            Ok(content_sha256) => {
+                self.emitter
+                    .emit(ContentSha256Calculated {
+                        record_id: msg.record_id,
+                        content_sha256,
+                    })
+                    .await;
+            }
+            Err(err) => {
+                tracing::error!(
+                    ?err,
+                    %msg.record_id,
+                    ?msg.content_path,
+                    "Failed to calculate SHA-256",
+                );
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -70,24 +91,24 @@ pub struct CalculateSha256 {
 impl Handler<CalculateSha256> for Sha256Calculator {
     async fn handle(&mut self, msg: CalculateSha256, _ctx: &mut Context<Self>) {
         tracing::debug!(msg.name = "CalculateSha256", %msg.record_id);
-        match self.calculate(&msg.content_path).await {
-            Ok(content_sha256) => {
-                self.emitter
-                    .emit(ContentSha256Calculated {
-                        record_id: msg.record_id,
-                        content_sha256,
-                    })
-                    .await;
-            }
-            Err(err) => {
-                tracing::error!(
-                    ?err,
-                    %msg.record_id,
-                    ?msg.content_path,
-                    "Failed to calculate SHA-256",
-                );
-            }
-        }
+        self.calculate_and_emit(msg).await;
+    }
+}
+
+/// Same as `CalculateSha256`, but replies when the calculation is done.
+///
+/// This is used for the records found without SHA-256 at startup, which may be far more than the
+/// mailbox can hold.  The sender waits for each reply before sending the next one.
+#[derive(Message)]
+#[reply()]
+pub struct BackfillSha256(pub CalculateSha256);
+
+#[async_trait]
+impl Handler<BackfillSha256> for Sha256Calculator {
+    async fn handle(&mut self, msg: BackfillSha256, _ctx: &mut Context<Self>) {
+        let BackfillSha256(msg) = msg;
+        tracing::debug!(msg.name = "BackfillSha256", %msg.record_id);
+        self.calculate_and_emit(msg).await;
     }
 }
 
