@@ -1,0 +1,135 @@
+# SQLite 導入可否の評価計画
+
+親 issue: [#18](https://github.com/fetburner/mirakc/issues/18)、この文書の issue: [#20](https://github.com/fetburner/mirakc/issues/20)
+
+この文書は、実装と計測の前に「何を同じに揃えて比べるか」を固定する。`trial-sqlite` は破棄する
+想定のブランチで、main にはマージしない。性能・メモリの劣化をどこまで許すかは、ベースラインを
+実測した後で [#25](https://github.com/fetburner/mirakc/issues/25) がこの文書に追記する。
+
+## 比較対象
+
+| ID | バイナリ | 説明 |
+|----|----------|------|
+| A  | `29aabd99b58141c4cde1f32a3e9d47c71e42865d` | 現行の JSON + in-memory |
+| A' | 計測時点の main（commit を記録する） | A に [#13](https://github.com/fetburner/mirakc/issues/13)、[#14](https://github.com/fetburner/mirakc/issues/14)、[#15](https://github.com/fetburner/mirakc/issues/15)、[#17](https://github.com/fetburner/mirakc/issues/17) の対策を入れたもの |
+| B  | `trial-sqlite`（commit を記録する） | 録画の予約・履歴・record metadata を SQLite に移したもの。EPG は現行のまま |
+
+- #13・#14・#17 は、B と同じ永続性の契約を JSON でも満たすために入れる。
+- #15 は、一覧の実装改善の効果と SQLite の効果を分けるために入れる。
+- #16 は EPG だけに関わるので、構成 C/D に進む場合に限り A' の必須項目にする。
+- #8、#11、#12 などの既存バグの修正は main に入れ、`trial-sqlite` には main をマージして
+  取り込む。A' と B の間で、main 由来の差が出ないようにする（B の計測前に同じ main を取り込む）。
+- TS コンテンツは、どの構成でもファイルシステムに置く。
+
+## 永続性の契約
+
+### 共通の前提
+
+- **commit 済み**とは、プロセス死と電源断のどちらの後にも残る状態を指す。
+  - JSON: 一時ファイルの `fsync`、`rename`、親ディレクトリの `fsync` がすべて成功した状態。
+  - SQLite: WAL で `synchronous=FULL` 以上、または rollback journal で `synchronous=EXTRA`。
+    WAL の `NORMAL` と rollback journal の `FULL` は、電源断で直近の commit を失うことがある
+    （[PRAGMA synchronous](https://www.sqlite.org/pragma.html#pragma_synchronous)）ので、
+    予約・record には使わない。再生成できる EPG には使ってよい。
+- 成功応答とイベントは、対象が commit 済みになった後にだけ出す。
+- 一度の操作で変わる複数の項目は、再起動後に「全部反映」か「全部未反映」のどちらかに見える。
+  ファイルシステム上のコンテンツは DB や JSON と同時には commit できないので、この原則の対象外
+  とし、下の表で順序を決める。
+- SSE のイベントは再送しない。切断や再起動をまたいだクライアントは、API を取り直せば確定状態に
+  追いつける。
+- 予約や record を保存したファイルや DB が読めないときは、空の状態で上書きしない。読めなかった
+  ことを観測できるようにする。
+- commit の成否がわからない失敗（`rename` 後の親ディレクトリの `fsync` 失敗など）では、成功を
+  返さない。再起動後は「反映」「未反映」のどちらでもよいが、中途半端な状態にはしない。
+
+### 電源断の扱い
+
+プロセス死（SIGKILL、OOM kill、abort）は [#24](https://github.com/fetburner/mirakc/issues/24) と
+[#32](https://github.com/fetburner/mirakc/issues/32) の障害試験で判定する。電源断は SIGKILL では
+再現できないので、この 2 つの結果から電源断耐性を主張しない。電源断の列は、実装の同期方法を
+コードと syscall の記録（`fsync` / `fdatasync` の対象と順序）で確認して判定する。VM の
+ブロックデバイス障害注入を用意できる場合は別 issue で扱う。
+
+### 操作ごとの契約
+
+「失敗時」は、書き込み・同期・rename・DB の commit が `ENOSPC` や `EIO` で失敗した場合を指す。
+
+| 操作 | 成功時に残るもの | 失敗時の応答 | プロセス死からの再起動後 | 電源断からの再起動後 |
+|------|------------------|--------------|--------------------------|----------------------|
+| 予約の追加（`POST /api/recording/schedules`） | 応答（201）の時点で予約が commit 済み | 5xx。予約は一覧にもキューにも残らず、再試行が 409 にならない | 201 を返した予約はある。5xx を返した予約はない。応答前に死んだ予約はどちらか一方 | プロセス死と同じ |
+| 予約の削除（個別・タグ・全件） | 応答（200）の時点で削除が commit 済み | 5xx。予約は残り、録画中なら録画を止めない。タグ・全件は全部残る | 200 を返した削除は復活しない。一括削除が一部だけ反映されることはない | プロセス死と同じ |
+| 予約履歴の削除 | 応答（200）の時点で削除が commit 済み | 5xx。履歴は残る | 200 を返した削除は復活しない | プロセス死と同じ |
+| 手動の録画開始（`POST /api/recording/recorders`） | 応答（201）の時点で予約と `recording` の record が commit 済み | 5xx。録画を始めず、予約も record も残さない | 予約と record の片方だけがある状態にならない。recorder のない `recording` は起動時に失敗へ倒す（[#8](https://github.com/fetburner/mirakc/issues/8)） | プロセス死と同じ |
+| 予約による録画の開始 | `recording.started` と `recording.record-saved` の時点で、予約の状態と record が commit 済み | **録画は続ける**。成功のイベントは出さず、`recording.record-broken` とエラーログで観測できる。保存は後で再試行する | 同上。コンテンツは残す | プロセス死と同じ |
+| 録画の終了（成功） | `recording.record-saved`（`finished`）と `recording.stopped` の時点で、record と予約の履歴への移動が commit 済み | コンテンツは残す。成功のイベントは出さず、`recording.record-broken` とエラーログで観測できる。保存は後で再試行する | record と予約の状態が食い違わない。commit 前に死んだ場合は起動時の照合で失敗扱いにする。コンテンツは消さない | プロセス死と同じ |
+| 録画の失敗（開始できない・パイプライン異常・I/O エラー） | `recording.failed` の時点で、予約の状態と理由（record があれば record も）が commit 済み | 同上。`recording.failed` は commit できるまで出さない | 同上。失敗した予約が `recording` に戻らない | プロセス死と同じ |
+| EPG・放送情報による予約の更新（時刻変更、EPG からの削除、期限切れ、チューナー待ち） | `recording.rescheduled` / `recording.failed` の時点で変更が commit 済み | メモリ上の新しい状態で録画の判断を続ける。イベントは保存できるまで出さず、保存を再試行する | 変更前か変更後のどちらか。EPG と放送情報から同じ状態に収束し、録画キューに戻る | プロセス死と同じ |
+| record の削除（`purge` なし） | 応答の `recordRemoved: true` と `recording.record-removed` の時点で削除が commit 済み | record は残り、`recordRemoved: true` を返さない | `true` を返した削除は復活しない | プロセス死と同じ |
+| record の削除（`purge=true`） | コンテンツ（とログ）を先に消し、その後で record の削除を commit する | コンテンツを消せない、または record の削除を commit できないときは record を残す。同じ要求の再試行で完了できる | 「record はあるがコンテンツがない」はあり得る（再試行で消せる）。「コンテンツはあるが record がない」は作らない | プロセス死と同じ |
+| SHA-256 の反映 | `recording.content-sha256-calculated` の時点で record の値が commit 済み。record が残っている場合だけ更新する | イベントを出さない。`sha256` が `null` のまま残り、次の起動時に計算し直す | 値があるか `null` かのどちらか。`null` なら計算し直す。削除済みの record は復活せず、`record-broken` も出ない（[#11](https://github.com/fetburner/mirakc/issues/11)） | プロセス死と同じ |
+| EPG の保存（services / clocks / EIT） | 応答もイベントも保存の完了を約束しない | エラーログを出し、直前に保存できた内容を残す。メモリ上の EPG は使い続ける | 直前に保存できた内容か、今回の内容のどちらか。壊れたファイルを残さない | 直近の保存は失われてよい（次の収集で再生成する）。壊れて起動できない状態にはしない |
+
+「保存は後で再試行する」の再試行の間隔や回数は、実装する issue
+（[#13](https://github.com/fetburner/mirakc/issues/13)、[#17](https://github.com/fetburner/mirakc/issues/17)、
+[#29](https://github.com/fetburner/mirakc/issues/29)）で決める。
+
+A はこの契約を満たす前提ではない。A の違反は #24 の結果に「契約違反」として記録し、比較の起点に
+する。A' と B は全行を満たすことを合格の条件にする。
+
+## 測定条件
+
+### 環境
+
+- 基準は x86_64。Linux、ローカル filesystem（ext4 を基本）で測る。ARM64 実機は
+  [#33](https://github.com/fetburner/mirakc/issues/33) で扱う。
+- 試行ごとに次を記録する: CPU の型番とコア数、メモリ量、カーネル、ディストリビューション、
+  filesystem と mount options、ストレージの種類（SSD / HDD / SD / eMMC / 仮想ディスク）、
+  仮想化の有無、rustc の版、ビルド profile、バイナリの commit、SQLite の版と compile options。
+- バイナリは全構成とも `cargo build --locked --release` で、同じ toolchain からビルドする。
+- メモリは「制限なし」と「cgroup の `memory.max` = 256MiB」の 2 条件。
+- 共有ホストの仮想マシンで測った値は、絶対値を実機の性能として扱わず、同じ日に同じホストで
+  交互に測った構成間の比較にだけ使う。
+
+### cold と warm
+
+- **cold**: mirakc のプロセスを起動し直し、直前に `sync` してから page cache を落とす
+  （`/proc/sys/vm/drop_caches` に `3`）。落とせない環境では cold と呼ばず「プロセス再起動のみ」
+  と記録する。
+- **warm**: 同じプロセスで、対象の操作を 100 回流した後に測る。
+
+### 回数と集計
+
+- 起動時間など 1 試行で 1 値の項目は、1 回の実行で 10 試行。
+- API など分布を取る項目は、1 回の実行で 1,000 要求以上。
+- どちらも独立した実行を 5 回繰り返す。
+- 構成は A → A' → B → A → … の順に交互に実行し、時間帯による偏りを減らす。
+- 実行ごとに p50 / p95 / p99 / max を出し、5 回の中央値と最小〜最大をばらつきとして示す。
+  試行を外れ値として除かない。失敗した試行は件数と理由を残す。
+- syscall の計数（`fsync`、`open`、`stat`）は時間の計測を遅くするので、別の実行に分ける。
+- 取れなかった項目は欠測と書き、0 にしない。
+
+### raw results の形式と置き場所
+
+`trial-sqlite` の `bench/results/<issue 番号>/<開始日時 UTC>-<構成>-<環境名>/` に置く。
+
+| ファイル | 内容 |
+|----------|------|
+| `env.json` | 上の環境情報、実行コマンド、fixture の seed・件数・基準時刻 |
+| `trials.jsonl` | 1 行 1 試行。`scenario`、`metric`、`value`、`unit`、`run`、`trial` |
+| `summary.md` | 集計表 |
+
+大きい syscall の生ログなどはコミットせず、集計値だけを `trials.jsonl` に入れる。
+
+## 途中で打ち切る条件
+
+次のどれかに当たった時点で、残りの作業を止めて理由を #18 に書く。
+
+1. 対応ターゲット（`cross-build.yml` の 9 つと `docker/` の Debian / Alpine）のどれかで SQLite を
+   ビルドできず、回避策もない（[#26](https://github.com/fetburner/mirakc/issues/26)）。
+2. ベースライン（[#25](https://github.com/fetburner/mirakc/issues/25)）で録画側の保存と一覧に
+   改善の余地がなく、整合性（#17）も JSON のままで契約を満たせる見通しが立つ。
+3. SQLite のサイズ増が #25 で決める許容値を超える。
+4. B が、A' の通る障害シナリオで契約違反になり、直せない。
+
+macOS は CI で公式にはサポートされていない（`continue-on-error`）ので、macOS だけのビルド失敗は
+打ち切りの理由にせず、記録する。
