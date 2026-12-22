@@ -64,6 +64,7 @@ use crate::tuner::TunerSubscriptionId;
 
 use content_source::open_content_stream;
 use content_source::write_content;
+use sha256::BackfillSha256;
 use sha256::CalculateSha256;
 use sha256::Sha256Calculator;
 
@@ -362,11 +363,11 @@ impl<T, E, O> RecordingManager<T, E, O> {
         }
     }
 
-    // For testing purposes, we pass an emitter instead of using self.sha256calculator directly in
-    // this method.
-    async fn check_records(&self, emitter: Emitter<CalculateSha256>) {
+    // Returns requests for the records whose SHA-256 has not yet been calculated.
+    async fn check_records(&self) -> Vec<CalculateSha256> {
         debug_assert!(self.config.recording.is_records_api_enabled());
         let records_dir = self.config.recording.records_dir.as_ref().unwrap();
+        let mut requests = vec![];
 
         for record_path in glob_records(records_dir) {
             match load_record(&self.config, &record_path).await {
@@ -375,14 +376,11 @@ impl<T, E, O> RecordingManager<T, E, O> {
                 }
                 Ok((record, Some(_))) => {
                     // The content file exists, but its SHA-256 has not yet been calculated.
-                    // Send a CalculateSha256 message to Sha256Calculator.
                     let content_path = make_content_path(&self.config, &record).unwrap();
-                    emitter
-                        .emit(CalculateSha256 {
-                            record_id: record.id.clone(),
-                            content_path,
-                        })
-                        .await;
+                    requests.push(CalculateSha256 {
+                        record_id: record.id.clone(),
+                        content_path,
+                    });
                 }
                 Ok((_record, None)) => {
                     // No content file, nothing to do.
@@ -396,6 +394,8 @@ impl<T, E, O> RecordingManager<T, E, O> {
                 }
             }
         }
+
+        requests
     }
 }
 
@@ -470,9 +470,18 @@ where
         self.set_timer(ctx);
 
         if self.config.recording.is_records_api_enabled() {
-            debug_assert!(self.sha256_calculator.is_some());
-            let emitter = self.sha256_calculator.as_ref().unwrap().emitter();
-            self.check_records(emitter).await;
+            let calculator = self.sha256_calculator.clone().unwrap();
+            let requests = self.check_records().await;
+            // Don't wait for them here.  `Sha256Calculator` sends the results back to this actor,
+            // which cannot receive them until this method returns.
+            ctx.spawn_task(async move {
+                for request in requests {
+                    if let Err(err) = calculator.call(BackfillSha256(request)).await {
+                        tracing::warn!(?err, "Stop calculating SHA-256 of the remaining records");
+                        break;
+                    }
+                }
+            });
         }
     }
 

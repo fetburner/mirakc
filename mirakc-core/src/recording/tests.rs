@@ -2076,15 +2076,13 @@ async fn test_check_records_has_content_sha256() {
     let content_path = make_content_path(&config, &record).unwrap();
     assert!(file_util::save_data(b"0123456789", &content_path));
 
-    let mut emitter = MockCalculateSha256Validator::new();
-    emitter.expect_emit().never();
-
     let mut broken = MockRecordBrokenValidator::new();
     broken.expect_emit().never();
 
     let mut manager = recording_manager!(config);
     manager.record_broken.register(Emitter::new(broken));
-    manager.check_records(Emitter::new(emitter)).await;
+    let requests = manager.check_records().await;
+    assert!(requests.is_empty());
 }
 
 #[test(tokio::test)]
@@ -2100,15 +2098,13 @@ async fn test_check_records_not_has_content_sha256() {
     let content_path = make_content_path(&config, &record).unwrap();
     assert!(file_util::save_data(b"0123456789", &content_path));
 
-    let mut emitter = MockCalculateSha256Validator::new();
-    emitter.expect_emit().returning(|_| ()).once();
-
     let mut broken = MockRecordBrokenValidator::new();
     broken.expect_emit().never();
 
     let mut manager = recording_manager!(config);
     manager.record_broken.register(Emitter::new(broken));
-    manager.check_records(Emitter::new(emitter)).await;
+    let requests = manager.check_records().await;
+    assert_eq!(requests.len(), 1);
 }
 
 #[test(tokio::test)]
@@ -2121,15 +2117,13 @@ async fn test_check_records_no_content_file() {
     let record_path = make_record_path(&config, &id).unwrap();
     assert!(file_util::save_json(&record, &record_path));
 
-    let mut emitter = MockCalculateSha256Validator::new();
-    emitter.expect_emit().never();
-
     let mut broken = MockRecordBrokenValidator::new();
     broken.expect_emit().never();
 
     let mut manager = recording_manager!(config);
     manager.record_broken.register(Emitter::new(broken));
-    manager.check_records(Emitter::new(emitter)).await;
+    let requests = manager.check_records().await;
+    assert!(requests.is_empty());
 }
 
 #[test(tokio::test)]
@@ -2141,15 +2135,74 @@ async fn test_check_records_broken() {
     let record_path = make_record_path(&config, &id).unwrap();
     assert!(file_util::save_data(b"0123456789", &record_path));
 
-    let mut emitter = MockCalculateSha256Validator::new();
-    emitter.expect_emit().never();
-
     let mut broken = MockRecordBrokenValidator::new();
     broken.expect_emit().returning(|_| ()).once();
 
     let mut manager = recording_manager!(config);
     manager.record_broken.register(Emitter::new(broken));
-    manager.check_records(Emitter::new(emitter)).await;
+    let requests = manager.check_records().await;
+    assert!(requests.is_empty());
+}
+
+// Creates finished records without SHA-256 and returns their paths.
+fn create_records_without_sha256(config: &Config, num_records: usize) -> Vec<PathBuf> {
+    (0..num_records)
+        .map(|n| {
+            let id = RecordId(format!("{n:032X}"));
+            let record = record!(finished: id.value());
+            // Not `file_util::save_json()`, which syncs each file to the disk.
+            let record_path = make_record_path(config, &id).unwrap();
+            std::fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+            let content_path = make_content_path(config, &record).unwrap();
+            std::fs::write(content_path, b"0123456789").unwrap();
+            record_path
+        })
+        .collect()
+}
+
+#[test(tokio::test)]
+async fn test_started_calculates_sha256_of_records() {
+    let temp_dir = TempDir::new().unwrap();
+    let config = config_for_test(temp_dir.path());
+    let record_paths = create_records_without_sha256(&config, 3);
+
+    let system = System::new();
+    {
+        let _manager = system.spawn_actor(recording_manager!(config.clone())).await;
+
+        timeout(async {
+            for record_path in record_paths.iter() {
+                loop {
+                    // The record may be being overwritten.
+                    if let Ok((record, _)) = load_record(&config, record_path).await {
+                        if record.content_sha256.is_some() {
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }
+        })
+        .await;
+    }
+    system.shutdown().await;
+}
+
+// The mailbox of an actor holds 256 messages, and RecordingManager and Sha256Calculator send
+// messages to each other while records without SHA-256 are processed at startup.
+#[test(tokio::test)]
+async fn test_started_with_many_records_without_sha256() {
+    let temp_dir = TempDir::new().unwrap();
+    let config = config_for_test(temp_dir.path());
+    create_records_without_sha256(&config, 600);
+
+    let system = System::new();
+    {
+        let manager = system.spawn_actor(recording_manager!(config.clone())).await;
+        let result = timeout(manager.call(QueryRecordingSchedules)).await;
+        assert_matches!(result, Ok(_));
+    }
+    system.shutdown().await;
 }
 
 fn config_for_test<P: AsRef<Path>>(dir: P) -> Arc<Config> {
@@ -2274,14 +2327,5 @@ mockall::mock! {
     #[async_trait]
     impl Emit<ContentSha256Calculated> for ContentSha256CalculatedValidator {
         async fn emit(&self, msg: ContentSha256Calculated);
-    }
-}
-
-mockall::mock! {
-    CalculateSha256Validator {}
-
-    #[async_trait]
-    impl Emit<CalculateSha256> for CalculateSha256Validator {
-        async fn emit(&self, msg: CalculateSha256);
     }
 }
