@@ -96,6 +96,10 @@ pub struct RecordingManager<T, E, O> {
     recorders: HashMap<ProgramId, Recorder>,
     timer_token: Option<CancellationToken>,
 
+    // Services which the EPG has listed since startup.  Only these can be removed from the EPG.
+    // The EPG may not have a service yet, e.g. when it starts without its cache.
+    listed_services: HashSet<ServiceId>,
+
     recording_started: EmitterRegistry<RecordingStarted>,
     recording_stopped: EmitterRegistry<RecordingStopped>,
     recording_failed: EmitterRegistry<RecordingFailed>,
@@ -120,6 +124,7 @@ impl<T, E, O> RecordingManager<T, E, O> {
             history: Default::default(),
             recorders: Default::default(),
             timer_token: None,
+            listed_services: Default::default(),
             recording_started: Default::default(),
             recording_stopped: Default::default(),
             recording_failed: Default::default(),
@@ -2397,6 +2402,7 @@ impl<T, E, O> RecordingManager<T, E, O> {
     ) -> bool {
         let mut changed = false;
         let mut removed = vec![];
+        self.listed_services.extend(services.keys().copied());
         self.schedules.retain(|&program_id, schedule| {
             if schedule.is_recording() {
                 return true;
@@ -2410,12 +2416,13 @@ impl<T, E, O> RecordingManager<T, E, O> {
                     }
                     true
                 }
-                None => {
+                None if self.listed_services.contains(&service_id) => {
                     tracing::warn!(%schedule.program.id, "Removed from EPG");
                     removed.push(program_id);
                     changed = true;
                     false
                 }
+                None => true,
             }
         });
 
