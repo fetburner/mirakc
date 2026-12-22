@@ -110,3 +110,54 @@ $ python3 bench/harness/run.py --binary target/release/mirakc --label A \
 - `--syscalls` は別の実行で、時間は記録しない。`strace` が要る。mirakc が起動するコマンドの
   syscall は数えない。
 - 起動時は EPG のジョブも走る。`--epg-fresh` を付けると `MIRAKC_EPG_FRESH_PERIOD` で省く。
+
+## 録画の並走シナリオ
+
+`bench/harness/recording.py` は、手動録画を複数同時に繰り返しながら、ライブ配信、EPG の更新と
+保存、record の一覧・個別 API と番組 API、record の削除、SHA-256 の計算を並走させる
+（[#23](https://github.com/fetburner/mirakc/issues/23)）。
+
+```console
+$ python3 bench/harness/recording.py --binary target/release/mirakc --label A --smoke
+$ python3 bench/harness/recording.py --binary target/release/mirakc --label A \
+    --base-time "$BASE_TIME" --concurrent 4 --duration 60 --cycles 5 --runs 5
+```
+
+チューナーの代わりの `paced_tuner.py` は、チューナーのプロセスの ID、通し番号、生成時刻を書いた
+188 バイトの packet を一定の速さ（`--rate`、既定 2 MB/s）で出す。filter は `cat` にするので、
+録画の content には出たままの packet が残る。record の欠落は通し番号で調べる（`ts.py`）。
+負荷のかけ方は次の引数で変える。0 にするとその負荷はない。
+
+| 引数 | 既定値 | 内容 |
+|------|--------|------|
+| `--concurrent` | 4 | 同時に録画する数（channel を分ける） |
+| `--duration` / `--cycles` | 60 / 5 | 1 回の録画の秒数と、続けて行う回数 |
+| `--baseline-secs` | 30 | 最初の録画の前に、録画なしで負荷をかける秒数 |
+| `--streams` | 2 | ライブ配信のクライアント数 |
+| `--api-interval` | 0.1 | API 要求の間隔（秒） |
+| `--epg-update-secs` | 10 | EPG の収集の間隔。EIT を 2 通りで交互に返す |
+| `--remove-per-cycle` | 10 | 録画のたびに削除する fixture の record の件数（前の回の録画も消す） |
+
+性能とは別に、次のどれかがあれば不合格にして終了コード 1 を返し、`summary.md` の
+`Recording integrity` に列挙する。
+
+- 開始・停止の要求が失敗する、record が `finished` にならない、SHA-256 がファイルと合わない
+- content の packet の欠落・重複・順序の乱れ、packet でないデータ、別のチューナーのデータの混入
+- 停止の要求より `--max-tail-loss-ms`（既定 1000）以上前に生成したデータがない
+- API がエラーを返す、ライブ配信が何も受け取れない
+
+`--drop-every N` はチューナーに N 個ごとの packet を捨てさせ、欠落が検出されることを確かめる。
+
+| metric | 内容 |
+|--------|------|
+| `lost_packets`、`repeated_packets`、`garbage_bytes`、`tuner_changes` | content の欠落と混入 |
+| `truncated_bytes` | content の末尾の切れた packet。停止はバイトの境目を問わないので、不合格にしない |
+| `start_delay` | 録画の開始要求から、content の最初の packet の生成まで |
+| `stop_delay` | 停止要求から、content の最後の packet の生成まで（負なら末尾が入っていない） |
+| `latency` | API の応答時間。最初の録画の前（`before recording`）、録画中（`recording`）、停止の後（`after stop`、SHA-256 の計算を含む）に分ける |
+| `live_stream` の `lost_packets` | 配信の欠落。受信が遅いと mirakc が捨てるので、不合格にしない |
+| `dropped_chunk_warnings`、`epg_updates` | ログにある `No space, drop chunks` の行数と、EPG の収集の回数 |
+
+```console
+$ python3 -m unittest discover -s bench/harness
+```
