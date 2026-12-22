@@ -66,3 +66,47 @@ fixture を作る途中で、現行の main に次の 2 つを確認した。
 - **起動時の停止**: SHA-256 が未計算で content のある record が数百件あると、録画系の API が
   応答しなくなる（300 件では起きず、500 件で起きた）。EPG の API は応答する。
   `--unhashed 600 --records 1000` で再現する。
+
+## ハーネス
+
+mirakc のバイナリのパスを受け取り、起動、API の負荷、計測、集計を行う。コマンドライン、設定
+ファイル、Web API だけを使うので、どの構成も同じ手順で測れる。Linux 専用。
+
+```console
+$ cargo build --locked --release
+$ python3 bench/harness/run.py --binary target/release/mirakc --label A --smoke
+$ python3 bench/harness/run.py --binary target/release/mirakc --label A \
+    --base-time "$BASE_TIME" --schedules 1000 --records 10000 --memory-limit 256M --cold \
+    --syscalls --build-info "rustc 1.100.1, release"
+```
+
+`--smoke` は 1 分かからない確認用。指定しなければ、評価計画の回数（起動 10 試行、各 API 1,000 要求
+以上、5 回）で測る。record が 10,000 件だと一覧 API に時間がかかるので、`--max-scenario-secs` で
+上限を付けられる（付けた場合は要求数が 1,000 に満たないことがある。`requests` の行で分かる）。
+
+構成を比べるときは、全構成に同じ `--base-time`（現在時刻に近い値）を渡し、A → A' → B の順に
+交互に実行する。
+
+出力は `--out`（既定は `bench/results/adhoc/`）の `env.json`、`trials.jsonl`、`summary.md`。
+
+| scenario | 内容 |
+|----------|------|
+| `startup` | 起動から最初の応答まで（`http_ready`）と、fixture の予約・番組が全部返るまで（`data_ready`） |
+| `idle` | 起動後の RSS / PSS / cgroup の使用量 |
+| `programs_*`、`program_by_id` | `/api/programs` の全件、サービス別、ID 指定 |
+| `schedules_list`、`schedule_add`、`schedule_delete` | 予約の一覧、追加、削除 |
+| `records_list`、`record_by_id` | record の一覧、個別 |
+| `whole_run` | peak RSS、cgroup の peak、OOM、CPU 時間、正常終了 |
+| `files` | 終了後の保存ファイルのサイズ（content は除く） |
+
+読み方の注意:
+
+- `logical_write_bytes` は `/proc/<pid>/io` の `wchar` で、HTTP の応答とログも含む。保存の書き込み量
+  は、`--syscalls` の `file_write_bytes`（fixture 内のファイルへの write の合計）と
+  `physical_write_bytes` で比べる。mmap への書き込みはどちらの `file_write_bytes` にも入らない。
+- `cpu_ms` の分解能は 10 ms。
+- cgroup の値は子プロセスと page cache を含む。cgroup を作れない環境では欠測になる。
+- `--cold` は `drop_caches` を使うので root が要る。できない場合は欠測として記録する。
+- `--syscalls` は別の実行で、時間は記録しない。`strace` が要る。mirakc が起動するコマンドの
+  syscall は数えない。
+- 起動時は EPG のジョブも走る。`--epg-fresh` を付けると `MIRAKC_EPG_FRESH_PERIOD` で省く。
