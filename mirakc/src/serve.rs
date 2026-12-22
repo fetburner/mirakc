@@ -32,6 +32,8 @@ pub async fn main(config: Arc<config::Config>) {
 }
 
 async fn serve(config: Arc<config::Config>, system: &System) -> Result<(), error::Error> {
+    sqlite::log_library_info();
+
     let string_table = string_table::load(&config.resource.strings_yaml);
 
     let tuner_manager = system

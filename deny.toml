@@ -87,6 +87,9 @@ allow-build-scripts = [
     # NOTE: The environment variable `ICU4X_DATA_DIR` is used for replacing data.
     "icu_properties_data",
     "libc",
+    # NOTE: Compiles the bundled SQLite source.  Environment variables such as
+    # `LIBSQLITE3_FLAGS` and `SQLITE3_LIB_DIR` change what gets built or linked.
+    "libsqlite3-sys",
     "lock_api",
     "memoffset",
     "mime_guess",
