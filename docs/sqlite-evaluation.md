@@ -78,10 +78,15 @@ A はこの契約を満たす前提ではない。A の違反は #24 の結果�
 
 ## PoC の SQLite の設定と DB の置き場所
 
-予約と予約の履歴は `<recording.basedir>/mirakc.sqlite3` に置く（[#28](https://github.com/fetburner/mirakc/issues/28)）。
+予約、予約の履歴、record は `<recording.basedir>/mirakc.sqlite3` に置く（[#28](https://github.com/fetburner/mirakc/issues/28)、
+[#29](https://github.com/fetburner/mirakc/issues/29)）。
 JSON の `schedules.v1.json` は読み書きせず、取り込みもしない。`basedir` を指定しない場合は保存しない。
 録画キューは DB から読まず、これまでどおりメモリ上の `BinaryHeap` で持つ。予約はすべてメモリに
 あり、DB の保存に失敗しても録画の判断を続ける必要があるためである。
+
+予約と record の変更は 1 つのトランザクションで保存し、イベントは commit の後に送る。
+`records-dir` は records API を有効にする指定としてだけ使い、`*.record.json` は読み書きしない。
+一覧で返す content のサイズと有無は、これまでどおり要求のたびに `stat` で調べる。
 
 SQLite の呼び出しは専用の thread で行う。書き込みは 1 本の接続を持つ thread にまとめ、読み取りは
 別の thread の接続を使う（[#27](https://github.com/fetburner/mirakc/issues/27)）。比較のために、

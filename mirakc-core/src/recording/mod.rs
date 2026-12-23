@@ -11,7 +11,6 @@ pub(crate) mod stub;
 use std::collections::BinaryHeap;
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::collections::hash_map::Entry;
 use std::path::Path;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -70,8 +69,8 @@ use sha256::BackfillSha256;
 use sha256::CalculateSha256;
 use sha256::Sha256Calculator;
 use store::History;
-use store::ScheduleStore;
 use store::Schedules;
+use store::Store;
 pub use store::make_database_path;
 
 const EXIT_RETRY: i32 = 222;
@@ -101,7 +100,7 @@ pub struct RecordingManager<T, E, O> {
     queue: BinaryHeap<QueueItem>,
     schedules: Schedules,
     history: History,
-    store: ScheduleStore,
+    store: Store,
     recorders: HashMap<ProgramId, Recorder>,
     timer_token: Option<CancellationToken>,
     // Set while the schedules or records in memory have not been saved and a retry is waiting.
@@ -174,32 +173,39 @@ impl<T, E, O> RecordingManager<T, E, O> {
         }
     }
 
-    // Writes only the schedules which have changed since the last successful saving.
-    async fn save_schedules(&mut self) -> Result<(), Error> {
+    // Writes the schedules, the history and the records which have changed since the last
+    // successful saving, in one transaction.
+    async fn save(&mut self) -> Result<(), Error> {
+        let records = self
+            .unsaved_records
+            .values()
+            .map(|unsaved| &unsaved.record)
+            .collect_vec();
         let result = self
             .store
-            .save(&self.config, &mut self.schedules, &mut self.history)
+            .save(
+                &self.config,
+                &mut self.schedules,
+                &mut self.history,
+                &records,
+            )
             .await;
         match result {
-            Ok(rows) => tracing::info!(rows, "Saved schedules"),
+            Ok(rows) => tracing::info!(rows, "Saved"),
             Err(err) => {
-                tracing::error!(%err, "Failed to save schedules");
-                return Err(Error::SaveFailed("schedules"));
+                tracing::error!(%err, "Failed to save");
+                return Err(Error::SaveFailed("schedules and records"));
             }
         }
+        self.unsaved_records.clear();
         Ok(())
     }
 
-    // Saves the records and the schedules, and then sends the pending events.
-    //
-    // Records are saved first.  A schedule stays in the `recording` state until the final state of
-    // its record is saved, so `recover_interrupted_recordings()` can make them agree with each other
-    // after the process dies at any point.
+    // Saves the changes, and then sends the pending events.
     async fn commit(&mut self) -> Result<(), Error> {
-        let records_saved = self.save_unsaved_records();
-        self.save_schedules().await?;
-        if !records_saved {
-            return Err(Error::SaveFailed("records"));
+        if let Err(err) = self.save().await {
+            self.emit_unsaved_records_broken().await;
+            return Err(err);
         }
 
         if let Some(token) = self.save_retry_token.take() {
@@ -209,37 +215,19 @@ impl<T, E, O> RecordingManager<T, E, O> {
         Ok(())
     }
 
-    // Returns `true` if all of them have been saved.
-    fn save_unsaved_records(&mut self) -> bool {
-        let record_ids = self.unsaved_records.keys().cloned().collect_vec();
-        for record_id in record_ids {
-            let record_path = make_record_path(&self.config, &record_id).unwrap();
-            if file_util::save_json(&self.unsaved_records[&record_id].record, &record_path) {
-                tracing::info!(?record_path, "Saved successfully");
-                let unsaved = self.unsaved_records.shift_remove(&record_id).unwrap();
-                self.finalize_schedule(unsaved);
-            } else {
-                tracing::error!(?record_path, "Failed to save");
+    // Only once for each record, not every time the saving is retried.
+    async fn emit_unsaved_records_broken(&mut self) {
+        let mut record_ids = vec![];
+        for (record_id, unsaved) in self.unsaved_records.iter_mut() {
+            if !unsaved.reported {
+                unsaved.reported = true;
+                record_ids.push(record_id.clone());
             }
         }
-        self.unsaved_records.is_empty()
-    }
-
-    fn finalize_schedule(&mut self, unsaved: UnsavedRecord) {
-        let (state, failure_reason) = match unsaved.final_state {
-            Some(final_state) => final_state,
-            None => return,
-        };
-        let program_id = unsaved.record.program.id;
-        // The schedule may have been removed.
-        match self.schedules.get(&program_id) {
-            Some(schedule) if schedule.is_recording() => (),
-            _ => return,
+        for record_id in record_ids {
+            self.emit_record_broken(record_id, "Failed to save record")
+                .await;
         }
-        let mut schedule = self.schedules.remove(&program_id).unwrap();
-        schedule.state = state;
-        schedule.failure_reason = failure_reason;
-        self.history.push(schedule);
     }
 
     fn has_unsaved_changes(&self) -> bool {
@@ -299,7 +287,7 @@ impl<T, E, O> RecordingManager<T, E, O> {
     where
         C: Spawn + EmitterFactory<SaveSchedules>,
     {
-        let statuses = self.recover_interrupted_records().await;
+        self.recover_interrupted_records().await;
 
         let program_ids = self
             .schedules
@@ -307,20 +295,21 @@ impl<T, E, O> RecordingManager<T, E, O> {
             .filter(|schedule| schedule.is_recording())
             .map(|schedule| schedule.program.id)
             .collect_vec();
-        if program_ids.is_empty() {
+        if program_ids.is_empty() && self.unsaved_records.is_empty() {
             return;
         }
 
         for program_id in program_ids {
+            let status = self.latest_record_status(program_id).await;
             let mut schedule = self.schedules.remove(&program_id).unwrap();
-            let (state, reason) = match statuses.get(&program_id) {
+            let (state, reason) = match status {
                 // The recording stopped and its record was saved, but the schedule was not.
-                Some((_, RecordingStatus::Finished)) => (RecordingScheduleState::Finished, None),
-                Some((_, RecordingStatus::Failed { reason })) => match reason {
+                Some(RecordingStatus::Finished) => (RecordingScheduleState::Finished, None),
+                Some(RecordingStatus::Failed { reason }) => match reason {
                     RecordingFailureReason::NeedRescheduling => {
-                        (RecordingScheduleState::Rescheduling, Some(reason.clone()))
+                        (RecordingScheduleState::Rescheduling, Some(reason))
                     }
-                    _ => (RecordingScheduleState::Failed, Some(reason.clone())),
+                    _ => (RecordingScheduleState::Failed, Some(reason)),
                 },
                 _ => (
                     RecordingScheduleState::Failed,
@@ -343,53 +332,64 @@ impl<T, E, O> RecordingManager<T, E, O> {
         self.commit_or_retry(ctx).await;
     }
 
-    // Returns the status of the latest record of each program.
-    async fn recover_interrupted_records(
-        &self,
-    ) -> HashMap<ProgramId, (DateTime<Jst>, RecordingStatus)> {
-        let mut statuses = HashMap::new();
+    async fn recover_interrupted_records(&mut self) {
         if !self.config.recording.is_records_api_enabled() {
-            return statuses;
+            return;
         }
-        let records_dir = self.config.recording.records_dir.as_ref().unwrap();
+        let rows = match self.store.recording_records(&self.config).await {
+            Ok(rows) => rows,
+            Err(err) => {
+                tracing::error!(%err, "Failed to load records");
+                return;
+            }
+        };
 
-        for record_path in glob_records(records_dir) {
+        for data in rows {
             // `check_records()` reports broken records.
-            let mut record = match load_record(&self.config, &record_path).await {
-                Ok((record, _)) => record,
+            let mut record: Record = match serde_json::from_str(&data) {
+                Ok(record) => record,
                 Err(_) => continue,
             };
 
-            if matches!(record.recording_status, RecordingStatus::Recording) {
-                tracing::warn!(?record_path, "Recording was interrupted, mark as failed");
-                // The last modification of the content is the best guess of when it stopped.
-                let end_time = make_content_path(&self.config, &record)
-                    .and_then(|path| path.metadata().and_then(|meta| meta.modified()).ok())
-                    .map(|time| DateTime::<chrono::Utc>::from(time).with_timezone(&Jst));
-                record.recording_end_time = end_time;
-                record.recording_duration =
-                    end_time.map(|end_time| end_time - record.recording_start_time);
-                record.recording_status = RecordingStatus::Failed {
-                    reason: RecordingFailureReason::Interrupted,
-                };
-                if !file_util::save_json(&record, &record_path) {
-                    tracing::error!(?record_path, "Failed to save");
-                }
-            }
-
-            let status = (record.recording_start_time, record.recording_status);
-            match statuses.entry(record.program.id) {
-                Entry::Vacant(entry) => {
-                    entry.insert(status);
-                }
-                Entry::Occupied(mut entry) if entry.get().0 < status.0 => {
-                    entry.insert(status);
-                }
-                Entry::Occupied(_) => (),
-            }
+            tracing::warn!(record.id = %record.id, "Recording was interrupted, mark as failed");
+            // The last modification of the content is the best guess of when it stopped.
+            let end_time = make_content_path(&self.config, &record)
+                .and_then(|path| path.metadata().and_then(|meta| meta.modified()).ok())
+                .map(|time| DateTime::<chrono::Utc>::from(time).with_timezone(&Jst));
+            record.recording_end_time = end_time;
+            record.recording_duration =
+                end_time.map(|end_time| end_time - record.recording_start_time);
+            record.recording_status = RecordingStatus::Failed {
+                reason: RecordingFailureReason::Interrupted,
+            };
+            // Nobody listens to events while starting up.
+            self.unsaved_records.insert(
+                record.id.clone(),
+                UnsavedRecord {
+                    record,
+                    reported: false,
+                },
+            );
         }
+    }
 
-        statuses
+    async fn latest_record_status(&mut self, program_id: ProgramId) -> Option<RecordingStatus> {
+        if !self.config.recording.is_records_api_enabled() {
+            return None;
+        }
+        let data = match self.store.latest_record(&self.config, program_id).await {
+            Ok(data) => data?,
+            Err(err) => {
+                tracing::error!(%err, "Failed to load a record");
+                return None;
+            }
+        };
+        let record: Record = serde_json::from_str(&data).ok()?;
+        // The one which has been recovered has not been saved yet.
+        match self.unsaved_records.get(&record.id) {
+            Some(unsaved) => Some(unsaved.record.recording_status.clone()),
+            None => Some(record.recording_status),
+        }
     }
 
     fn rebuild_queue(&mut self) {
@@ -439,39 +439,40 @@ impl<T, E, O> RecordingManager<T, E, O> {
         }
     }
 
-    async fn create_record(&mut self, record_path: &Path, record: &Record) {
-        tracing::info!(?record_path, "Creating record...");
-
-        if record_path.exists() {
-            tracing::warn!(?record_path, "Already exists, will be overwritten");
-        }
-
-        self.save_record(record_path, record.clone()).await;
-    }
-
-    // `recording.record-saved` is sent after the schedules are saved too.
-    async fn save_record(&mut self, record_path: &Path, record: Record) {
+    // The record is written by `commit()`, and `recording.record-saved` is sent after that.
+    fn save_record(&mut self, record: Record) {
         self.pending_events.push(PendingEvent::RecordSaved(
             record.id.clone(),
             record.recording_status.clone(),
         ));
-        if file_util::save_json(&record, record_path) {
-            tracing::info!(?record_path, "Saved successfully");
-            self.unsaved_records.shift_remove(&record.id);
-        } else {
-            tracing::error!(?record_path, "Failed to save");
-            self.emit_record_broken(record.id.clone(), "Failed to save record")
-                .await;
-            let record_id = record.id.clone();
-            let final_state = None;
-            self.unsaved_records.insert(
-                record_id,
-                UnsavedRecord {
-                    record,
-                    final_state,
-                },
-            );
+        let reported = self
+            .unsaved_records
+            .get(&record.id)
+            .is_some_and(|unsaved| unsaved.reported);
+        self.unsaved_records
+            .insert(record.id.clone(), UnsavedRecord { record, reported });
+    }
+
+    // Returns the one in the database.
+    async fn load_record(&mut self, id: &RecordId) -> Result<Record, Error> {
+        match self.store.record(&self.config, id).await {
+            Ok(Some(data)) => Ok(serde_json::from_str(&data)?),
+            Ok(None) => Err(Error::RecordNotFound),
+            Err(err) => Err(std::io::Error::other(err).into()),
         }
+    }
+
+    // Broken records are returned as errors with their IDs.
+    async fn load_records(&mut self) -> Result<Vec<(RecordId, serde_json::Result<Record>)>, Error> {
+        let rows = self
+            .store
+            .records(&self.config)
+            .await
+            .map_err(std::io::Error::other)?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, data)| (RecordId::from(id), serde_json::from_str(&data)))
+            .collect())
     }
 
     // Update record aggressively.
@@ -488,30 +489,26 @@ impl<T, E, O> RecordingManager<T, E, O> {
             }
         };
 
+        if !self.config.recording.is_records_api_enabled() {
+            return;
+        }
         let record_id = RecordId::from((recorder.started_at, program_id));
-        let record_path = match make_record_path(&self.config, &record_id) {
-            Some(record_path) => record_path,
-            None => {
-                // The records feature is disabled.
-                return;
-            }
-        };
+        let started_at = recorder.started_at;
+        let content_type = recorder.content_type.clone();
 
-        tracing::info!(?record_path, "Updating record...");
+        tracing::info!(%record_id, "Updating record...");
 
-        // The one which has not been saved is newer than the file.
+        // The one which has not been saved is newer than the one in the database.
         let loaded = match self.unsaved_records.get(&record_id) {
             Some(unsaved) => Ok(unsaved.record.clone()),
-            None => load_record(&self.config, &record_path)
-                .await
-                .map(|(record, _)| record),
+            None => self.load_record(&record_id).await,
         };
 
         let record = match loaded {
             Ok(mut record) => {
                 if !matches!(record.recording_status, RecordingStatus::Recording) {
                     tracing::warn!(
-                        ?record_path,
+                        %record_id,
                         "Recording status has been broken, will be overwritten"
                     );
                 }
@@ -523,7 +520,7 @@ impl<T, E, O> RecordingManager<T, E, O> {
                                 | RecordingScheduleState::Tracking
                                 | RecordingScheduleState::Waiting
                         ) {
-                            tracing::error!(?record_path, "inconsistent");
+                            tracing::error!(%record_id, "inconsistent");
                         }
                         record.update_by_schedule(schedule).await;
                     }
@@ -531,7 +528,7 @@ impl<T, E, O> RecordingManager<T, E, O> {
                         // The schedule may have been removed before this method is called.
                         // For example, `clear_schedules()` clears schedules before the
                         // recordings stop.
-                        tracing::warn!(?record_path, "No recording schedule, maybe canceled");
+                        tracing::warn!(%record_id, "No recording schedule, maybe canceled");
                         record.recording_status = RecordingStatus::Canceled;
                         record.recording_end_time = None;
                         record.recording_duration = None;
@@ -543,22 +540,16 @@ impl<T, E, O> RecordingManager<T, E, O> {
                 Some(schedule) => {
                     tracing::error!(
                         ?err,
-                        ?record_path,
+                        %record_id,
                         "Broken record, will be overwritten with new record"
                     );
                     let content_path =
                         make_content_path_from_schedule(&self.config, &record_id, schedule);
                     let content_path = make_relative_content_path(&self.config, &content_path);
-                    Record::new(
-                        record_id,
-                        recorder.started_at,
-                        schedule,
-                        content_path,
-                        recorder.content_type.clone(),
-                    )
+                    Record::new(record_id, started_at, schedule, content_path, content_type)
                 }
                 None => {
-                    tracing::error!(?err, ?record_path, "Broken record, skip updating");
+                    tracing::error!(?err, %record_id, "Broken record, skip updating");
                     self.emit_record_broken(record_id, "Broken record").await;
                     return;
                 }
@@ -575,7 +566,7 @@ impl<T, E, O> RecordingManager<T, E, O> {
             None
         };
 
-        self.save_record(&record_path, record).await;
+        self.save_record(record);
         // It reads the record, so it has to be saved before.
         if let Some(request) = request {
             self.pending_events
@@ -584,34 +575,34 @@ impl<T, E, O> RecordingManager<T, E, O> {
     }
 
     // Returns requests for the records whose SHA-256 has not yet been calculated.
-    async fn check_records(&self) -> Vec<CalculateSha256> {
+    async fn check_records(&mut self) -> Vec<CalculateSha256> {
         debug_assert!(self.config.recording.is_records_api_enabled());
-        let records_dir = self.config.recording.records_dir.as_ref().unwrap();
-        let mut requests = vec![];
+        let records = match self.load_records().await {
+            Ok(records) => records,
+            Err(err) => {
+                tracing::error!(%err, "Failed to load records");
+                return vec![];
+            }
+        };
 
-        for record_path in glob_records(records_dir) {
-            match load_record(&self.config, &record_path).await {
-                Ok((record, _)) if record.content_sha256.is_some() => {
-                    // The content SHA-256 has already been calculated.
-                }
-                Ok((record, Some(_))) => {
-                    // The content file exists, but its SHA-256 has not yet been calculated.
-                    let content_path = make_content_path(&self.config, &record).unwrap();
-                    requests.push(CalculateSha256 {
-                        record_id: record.id.clone(),
-                        content_path,
-                    });
-                }
-                Ok((_record, None)) => {
-                    // No content file, nothing to do.
-                }
+        let mut requests = vec![];
+        for (record_id, record) in records {
+            let record = match record {
+                Ok(record) => record,
                 Err(err) => {
-                    // The record has been broken.
-                    const MSG: &str = "Failed to load, maybe broken";
-                    tracing::error!(?record_path, ?err, MSG);
-                    let record_id = RecordId::from_record_path(&record_path);
+                    const MSG: &str = "Broken record";
+                    tracing::warn!(%err, %record_id, MSG);
                     self.emit_record_broken(record_id, MSG).await;
+                    continue;
                 }
+            };
+            // Nothing to do if it has been calculated or there is no content file.
+            if record.content_sha256.is_none() && content_size(&self.config, &record).is_some() {
+                let content_path = make_content_path(&self.config, &record).unwrap();
+                requests.push(CalculateSha256 {
+                    record_id: record.id.clone(),
+                    content_path,
+                });
             }
         }
 
@@ -854,7 +845,7 @@ where
         );
         let program_id = msg.schedule.program.id;
         self.add_schedule(msg.schedule)?;
-        if let Err(err) = self.save_schedules().await {
+        if let Err(err) = self.save().await {
             self.schedules.remove(&program_id);
             self.commit_or_retry(ctx).await;
             return Err(err);
@@ -967,7 +958,7 @@ where
         let program_id = msg.program_id;
         match self.schedules.remove(&program_id) {
             Some(schedule) => {
-                if let Err(err) = self.save_schedules().await {
+                if let Err(err) = self.save().await {
                     self.schedules.insert(program_id, schedule);
                     self.commit_or_retry(ctx).await;
                     return Err(err);
@@ -1060,7 +1051,7 @@ where
     ) -> <RemoveRecordingSchedules as Message>::Reply {
         tracing::debug!(msg.name = "RemoveRecordingSchedules", ?msg.target);
         let removed = self.remove_schedules(msg.target, Jst::now());
-        if let Err(err) = self.save_schedules().await {
+        if let Err(err) = self.save().await {
             for schedule in removed.into_iter() {
                 self.schedules.insert(schedule.program.id, schedule);
             }
@@ -1203,7 +1194,7 @@ where
     ) -> <DeleteRecordingHistory as Message>::Reply {
         tracing::debug!(msg.name = "DeleteRecordingHistory");
         let history = self.history.take();
-        if let Err(err) = self.save_schedules().await {
+        if let Err(err) = self.save().await {
             self.history.restore(history);
             self.commit_or_retry(ctx).await;
             return Err(err);
@@ -1324,7 +1315,7 @@ where
         }
         self.add_schedule(msg.schedule)?;
         // Don't start recording unless the schedule is saved.
-        if let Err(err) = self.save_schedules().await {
+        if let Err(err) = self.save().await {
             self.schedules.remove(&program_id);
             self.commit_or_retry(ctx).await;
             return Err(err);
@@ -1332,18 +1323,7 @@ where
         self.start_recording(program_id, ctx.address().clone(), ctx)
             .await;
         // The request succeeds only if the schedule and the record have been saved.
-        let record_saved = match self.recorders.get(&program_id) {
-            Some(recorder) => {
-                let record_id = RecordId::from((recorder.started_at, program_id));
-                !self.unsaved_records.contains_key(&record_id)
-            }
-            None => true,
-        };
-        let result = if record_saved {
-            self.save_schedules().await
-        } else {
-            Err(Error::SaveFailed("records"))
-        };
+        let result = self.save().await;
         if result.is_err() {
             self.abort_recording(program_id);
         }
@@ -1373,17 +1353,9 @@ impl<T, E, O> RecordingManager<T, E, O> {
             record_id = Some(RecordId::from((recorder.started_at, program_id)));
         }
 
+        // It has not been written, because the saving has failed.
         if let Some(ref record_id) = record_id {
             self.unsaved_records.shift_remove(record_id);
-            if let Some(record_path) = make_record_path(&self.config, record_id) {
-                if record_path.exists() {
-                    let result = std::fs::remove_file(&record_path)
-                        .and_then(|_| file_util::sync_parent_dir(&record_path));
-                    if let Err(err) = result {
-                        tracing::error!(%err, ?record_path, "Failed to remove");
-                    }
-                }
-            }
         }
 
         self.pending_events.retain(|event| match event {
@@ -1836,12 +1808,12 @@ where
         // actors receiving RecordingStarted messages can access the recorder.
         ctx.spawn_task(fut);
 
-        let record_path = make_record_path(&self.config, &record_id);
-        if let Some(record_path) = record_path {
+        if self.config.recording.is_records_api_enabled() {
             let schedule = self.schedules.get(&program_id).unwrap();
             let content_path = make_relative_content_path(&self.config, &content_path);
             let record = Record::new(record_id, now, schedule, content_path, content_type);
-            self.create_record(&record_path, &record).await;
+            tracing::info!(record.id = %record.id, "Creating record...");
+            self.save_record(record);
         }
 
         Ok(())
@@ -1880,17 +1852,19 @@ where
 }
 
 impl<T, E, O> RecordingManager<T, E, O> {
-    async fn query_records(&self) -> Result<Vec<(Record, Option<u64>)>, Error> {
-        let records_dir = match self.config.recording.records_dir.as_ref() {
-            Some(records_dir) => records_dir,
-            None => return Err(Error::WrongConfig("config.recording.records-dir")),
-        };
+    async fn query_records(&mut self) -> Result<Vec<(Record, Option<u64>)>, Error> {
+        if !self.config.recording.is_records_api_enabled() {
+            return Err(Error::WrongConfig("config.recording.records-dir"));
+        }
 
         let mut records = vec![];
-        for record_path in glob_records(records_dir) {
-            match load_record(&self.config, &record_path).await {
-                Ok(tuple) => records.push(tuple),
-                Err(err) => tracing::warn!(?record_path, ?err, "Failed to load, skip"),
+        for (record_id, record) in self.load_records().await? {
+            match record {
+                Ok(record) => {
+                    let size = content_size(&self.config, &record);
+                    records.push((record, size));
+                }
+                Err(err) => tracing::warn!(%record_id, %err, "Failed to load, skip"),
             }
         }
 
@@ -1932,13 +1906,14 @@ where
 }
 
 impl<T, E, O> RecordingManager<T, E, O> {
-    async fn query_record(&self, id: &RecordId) -> Result<(Record, Option<u64>), Error> {
-        let record_path = match make_record_path(&self.config, id) {
-            Some(record_path) => record_path,
-            None => return Err(Error::WrongConfig("config.recording.records-dir")),
-        };
+    async fn query_record(&mut self, id: &RecordId) -> Result<(Record, Option<u64>), Error> {
+        if !self.config.recording.is_records_api_enabled() {
+            return Err(Error::WrongConfig("config.recording.records-dir"));
+        }
 
-        load_record(&self.config, &record_path).await
+        let record = self.load_record(id).await?;
+        let size = content_size(&self.config, &record);
+        Ok((record, size))
     }
 }
 
@@ -1982,12 +1957,7 @@ where
 
 impl<T, E, O> RecordingManager<T, E, O> {
     async fn remove_record(&mut self, id: &RecordId, purge: bool) -> Result<(bool, bool), Error> {
-        let record_path = match make_record_path(&self.config, id) {
-            Some(record_path) => record_path,
-            None => return Err(Error::WrongConfig("config.recording.records-dir")),
-        };
-
-        let (record, _) = load_record(&self.config, &record_path).await?;
+        let (record, _) = self.query_record(id).await?;
 
         // The status is not enough, because it's left as `recording` if it cannot be saved.
         let recording = self
@@ -1998,7 +1968,7 @@ impl<T, E, O> RecordingManager<T, E, O> {
             });
         if recording {
             tracing::warn!(
-                ?record_path,
+                record.id = %id,
                 "Cannot remove the record while it's recording"
             );
             return Err(Error::InvalidRequest("Now recording"));
@@ -2023,7 +1993,7 @@ impl<T, E, O> RecordingManager<T, E, O> {
                     }
                 },
                 Ok(false) => {
-                    tracing::warn!(?record_path, ?content_path, "No content file");
+                    tracing::warn!(record.id = %id, ?content_path, "No content file");
                     content_removed = true;
                 }
                 Err(err) => {
@@ -2047,26 +2017,17 @@ impl<T, E, O> RecordingManager<T, E, O> {
             }
         }
 
-        debug_assert!(record_path.exists());
-        match tokio::fs::remove_file(&record_path).await {
+        match self.store.delete_record(&self.config, id).await {
             Ok(_) => {
                 // Otherwise it would be saved again.
-                if let Some(unsaved) = self.unsaved_records.shift_remove(id) {
-                    self.finalize_schedule(unsaved);
-                }
+                self.unsaved_records.shift_remove(id);
                 self.pending_events.retain(
                     |event| !matches!(event, PendingEvent::RecordSaved(record_id, _) if record_id == id),
                 );
-                // The removal may be lost by a power failure until the directory is synced.
-                match file_util::sync_parent_dir(&record_path) {
-                    Ok(_) => {
-                        record_removed = true;
-                        self.emit_record_removed(id.clone()).await;
-                    }
-                    Err(err) => tracing::error!(?err, ?record_path, "Failed to sync"),
-                }
+                record_removed = true;
+                self.emit_record_removed(id.clone()).await;
             }
-            Err(err) => tracing::error!(?err, ?record_path),
+            Err(err) => tracing::error!(%err, record.id = %id, "Failed to remove"),
         }
 
         Ok((record_removed, content_removed))
@@ -2118,16 +2079,11 @@ where
 
 impl<T, E, O> RecordingManager<T, E, O> {
     async fn open_content(
-        &self,
+        &mut self,
         id: &RecordId,
         range: Option<&ContentRange>,
     ) -> Result<ContentStream, Error> {
-        let record_path = match make_record_path(&self.config, id) {
-            Some(record_path) => record_path,
-            None => return Err(Error::WrongConfig("config.recording.records-dir")),
-        };
-
-        let (record, content_length) = load_record(&self.config, &record_path).await?;
+        let (record, content_length) = self.query_record(id).await?;
         let _content_length = match content_length {
             Some(content_length) if content_length > 0 => content_length,
             _ => return Err(Error::NoContent),
@@ -2220,8 +2176,11 @@ where
                 // Sending many messages in the message handler may cause a dead lock
                 // when the number of messages to be sent is larger than the capacity
                 // of the emitter's channel.  See the issue #705 for example.
-                let task =
-                    Self::emit_record_saved_for_each_record(self.config.clone(), emitter.clone());
+                let records = self.load_records().await.unwrap_or_else(|err| {
+                    tracing::error!(%err, "Failed to load records");
+                    vec![]
+                });
+                let task = Self::emit_record_saved_for_each_record(records, emitter.clone());
                 ctx.spawn_task(task);
                 let id = self.record_saved.register(emitter);
                 tracing::debug!(msg.name = "RegisterEmitter::RecordSaved", id);
@@ -2256,18 +2215,20 @@ where
 }
 
 impl<T, E, O> RecordingManager<T, E, O> {
-    async fn emit_record_saved_for_each_record(config: Arc<Config>, emitter: Emitter<RecordSaved>) {
-        let records_dir = config.recording.records_dir.as_ref().unwrap();
-        for record_path in glob_records(records_dir) {
-            match load_record(&config, &record_path).await {
-                Ok((record, _)) => {
+    async fn emit_record_saved_for_each_record(
+        records: Vec<(RecordId, serde_json::Result<Record>)>,
+        emitter: Emitter<RecordSaved>,
+    ) {
+        for (record_id, record) in records {
+            match record {
+                Ok(record) => {
                     let msg = RecordSaved {
                         record_id: record.id,
                         recording_status: record.recording_status,
                     };
                     emitter.emit(msg).await;
                 }
-                Err(err) => tracing::error!(?record_path, ?err, "Failed to load, skip"),
+                Err(err) => tracing::error!(%record_id, %err, "Failed to load, skip"),
             }
         }
     }
@@ -2546,10 +2507,6 @@ impl<T, E, O> RecordingManager<T, E, O> {
         // Don't move the schedule from `schedules` to `history` at this point.
         // The schedule may be used in `update_record()`.
 
-        let record_id = self
-            .recorders
-            .get(&program_id)
-            .map(|recorder| RecordId::from((recorder.started_at, program_id)));
         self.update_record(program_id).await;
 
         // Unlike the schedule, the recorder should be removed after the
@@ -2559,21 +2516,10 @@ impl<T, E, O> RecordingManager<T, E, O> {
         // TODO: Save recording logs to a file.
         self.pending_events.push(PendingEvent::Stopped(program_id));
 
+        // Saved together with the record in one transaction.
         if done {
-            match record_id.and_then(|id| self.unsaved_records.get_mut(&id)) {
-                // Keep the schedule in the `recording` state until the record is saved.
-                Some(unsaved) => {
-                    if let Some(schedule) = self.schedules.get_mut(&program_id) {
-                        unsaved.final_state =
-                            Some((schedule.state, schedule.failure_reason.take()));
-                        schedule.state = RecordingScheduleState::Recording;
-                    }
-                }
-                None => {
-                    if let Some(schedule) = self.schedules.remove(&program_id) {
-                        self.history.push(schedule);
-                    }
-                }
+            if let Some(schedule) = self.schedules.remove(&program_id) {
+                self.history.push(schedule);
             }
         }
 
@@ -2749,23 +2695,27 @@ where
     async fn handle(&mut self, msg: ContentSha256Calculated, _ctx: &mut Context<Self>) {
         tracing::debug!(msg.name = "ContentSha256Calculated", %msg.record_id, %msg.content_sha256);
         debug_assert!(self.config.recording.is_records_api_enabled());
-        let record_path = make_record_path(&self.config, &msg.record_id).unwrap();
-        match load_record(&self.config, &record_path).await {
-            Ok((mut record, _)) => {
+        match self.load_record(&msg.record_id).await {
+            Ok(mut record) => {
                 record.content_sha256 = Some(msg.content_sha256.clone());
-                if file_util::save_json(&record, &record_path) {
-                    tracing::info!(?record_path, "Updated successfully");
-                    self.content_sha256_calculated.emit(msg).await;
-                    self.emit_record_saved(record.id.clone(), record.recording_status.clone())
-                        .await;
+                match self.store.update_record(&self.config, &record).await {
+                    Ok(true) => {
+                        tracing::info!(%record.id, "Updated successfully");
+                        self.content_sha256_calculated.emit(msg).await;
+                        self.emit_record_saved(record.id, record.recording_status)
+                            .await;
+                    }
+                    Ok(false) => (),
+                    // It will be calculated again at the next startup.
+                    Err(err) => tracing::error!(%err, %record.id, "Failed to save"),
                 }
             }
             // The record is not broken, it has just been removed.
-            Err(Error::IoError(err)) if err.kind() == std::io::ErrorKind::NotFound => {
-                tracing::debug!(?record_path, "Removed while calculating SHA-256");
+            Err(Error::RecordNotFound) => {
+                tracing::debug!(%msg.record_id, "Removed while calculating SHA-256");
             }
             Err(err) => {
-                tracing::error!(?err, ?record_path, "Broken record, skip updating");
+                tracing::error!(?err, %msg.record_id, "Broken record, skip updating");
                 self.emit_record_broken(msg.record_id, "Broken record")
                     .await;
             }
@@ -3355,8 +3305,8 @@ pub struct RecordingOptions {
 
 struct UnsavedRecord {
     record: Record,
-    // Set to the schedule after the record is saved.
-    final_state: Option<(RecordingScheduleState, Option<RecordingFailureReason>)>,
+    // Set once `recording.record-broken` has been sent.
+    reported: bool,
 }
 
 enum PendingEvent {
@@ -3406,12 +3356,6 @@ impl RecordId {
 
     pub fn value(&self) -> &str {
         &self.0
-    }
-
-    fn from_record_path(record_path: &Path) -> Self {
-        debug_assert!(record_path.to_string_lossy().ends_with(".record.json"));
-        let id_str = record_path.file_prefix().unwrap();
-        Self::from(id_str.to_str().unwrap().to_owned())
     }
 }
 
@@ -3553,14 +3497,6 @@ fn get_first_error(results: &[std::io::Result<ExitStatus>]) -> Option<i32> {
         .find(|&code| code != 0)
 }
 
-fn make_record_path(config: &Config, record_id: &RecordId) -> Option<PathBuf> {
-    config
-        .recording
-        .records_dir
-        .as_ref()
-        .map(|records_dir| records_dir.join(format!("{}.record.json", record_id.value())))
-}
-
 fn make_content_filename(record_id: &RecordId) -> String {
     format!("{}.content", record_id.value())
 }
@@ -3605,35 +3541,14 @@ fn make_log_path_from_content_path(content_path: &Path) -> PathBuf {
     path
 }
 
-async fn load_record(config: &Config, record_path: &Path) -> Result<(Record, Option<u64>), Error> {
-    let data = tokio::fs::read(record_path).await?;
-    let record: Record = serde_json::from_slice(&data)?;
-    let content_path = make_content_path(config, &record).unwrap();
-    let size = content_path.is_file().then(|| {
+// `None` if there is no content file.
+fn content_size(config: &Config, record: &Record) -> Option<u64> {
+    let content_path = make_content_path(config, record).unwrap();
+    content_path.is_file().then(|| {
         content_path
             .metadata()
             .ok()
             .map(|metadata| metadata.len())
             .unwrap_or(0)
-    });
-    Ok((record, size))
-}
-
-fn glob_records(records_dir: &Path) -> impl Iterator<Item = PathBuf> {
-    let record_pattern = format!("{}/*.record.json", records_dir.to_str().unwrap());
-    glob::glob(&record_pattern)
-        .unwrap()
-        .filter_map(|record_path| match record_path {
-            Ok(record_path) if record_path.is_file() => {
-                Some(record_path)
-            }
-            Ok(record_path) => {
-                tracing::warn!(?record_path, "Not a regular file, skip");
-                None
-            }
-            Err(err) => {
-                tracing::warn!(record_path = ?err.path(), err = ?err.error(), "Not accessible, skip");
-                None
-            }
-        })
+    })
 }
