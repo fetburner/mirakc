@@ -173,6 +173,6 @@ where
     };
     recording_manager
         .call(recording::RemoveRecordingSchedules { target })
-        .await?;
+        .await??;
     Ok(())
 }

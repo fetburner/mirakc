@@ -34,6 +34,8 @@ pub enum Error {
     AccessDenied,
     #[error("Already exists")]
     AlreadyExists,
+    #[error("Failed to save {0}")]
+    SaveFailed(&'static str),
     #[error("Program ended")]
     ProgramEnded,
     #[error("Invalid path: {0}")]
