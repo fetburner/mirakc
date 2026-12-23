@@ -1,8 +1,208 @@
 //! SQLite is linked in order to evaluate whether mirakc should use it for storage.
 //!
-//! See docs/sqlite-evaluation.md.  Nothing is stored in SQLite yet.
+//! [`Database`] is the base on which schedules and records will be stored.  Nothing is stored in
+//! it yet.  See docs/sqlite-evaluation.md.
+//!
+//! SQLite is a synchronous library.  All the calls are made on two dedicated threads, one of which
+//! holds the only connection that writes, so that neither a slow write nor a checkpoint blocks the
+//! async runtime.
+
+mod schema;
+mod worker;
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 
 use rusqlite::Connection;
+use rusqlite::Transaction;
+use rusqlite::TransactionBehavior;
+
+use crate::config::SqliteConfig;
+use crate::config::SqliteJournalMode;
+use crate::config::SqliteSynchronous;
+use worker::Worker;
+
+/// How long a connection waits for a lock held by another one.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Sqlite(#[from] rusqlite::Error),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error("The database is closed")]
+    Closed,
+    #[error("Unsupported schema version: {0}")]
+    UnsupportedSchema(i64),
+    #[error("The journal mode cannot be changed, it is still {0}")]
+    JournalMode(String),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// The values of the PRAGMAs which a connection actually uses.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pragmas {
+    pub journal_mode: String,
+    /// 1: NORMAL, 2: FULL, 3: EXTRA
+    pub synchronous: i64,
+    /// A negative value is the size in KiB.
+    pub cache_size: i64,
+}
+
+impl Pragmas {
+    fn query(conn: &Connection) -> rusqlite::Result<Self> {
+        let get = |name| conn.pragma_query_value(None, name, |row| row.get::<_, i64>(0));
+        Ok(Pragmas {
+            journal_mode: conn.pragma_query_value(None, "journal_mode", |row| row.get(0))?,
+            synchronous: get("synchronous")?,
+            cache_size: get("cache_size")?,
+        })
+    }
+}
+
+/// A handle of a database.  Clones share the same connections.
+#[derive(Clone)]
+pub struct Database {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    // Fields are dropped in this order.  The writer is closed last, so that it can checkpoint.
+    reader: Worker,
+    writer: Worker,
+    writer_pragmas: Pragmas,
+    reader_pragmas: Pragmas,
+}
+
+impl Database {
+    /// Opens or creates the database.  This blocks, so call it only while starting up.
+    ///
+    /// The file must be on a local filesystem.
+    pub fn open(path: &Path, config: &SqliteConfig) -> Result<Self> {
+        // The page cache is shared out between the writer and the reader.
+        let cache_kib = (config.cache_size / 2 / 1024).max(1) as i64;
+
+        let mut writer = Connection::open(path)?;
+        writer.busy_timeout(BUSY_TIMEOUT)?;
+        set_journal_mode(&writer, config.journal_mode)?;
+        set_connection_pragmas(&writer, config.synchronous, cache_kib)?;
+        schema::migrate(&mut writer)?;
+
+        let reader = Connection::open(path)?;
+        reader.busy_timeout(BUSY_TIMEOUT)?;
+        set_connection_pragmas(&reader, config.synchronous, cache_kib)?;
+        reader.pragma_update(None, "query_only", true)?;
+
+        let writer_pragmas = Pragmas::query(&writer)?;
+        let reader_pragmas = Pragmas::query(&reader)?;
+        tracing::info!(?path, ?writer_pragmas, ?reader_pragmas, "Opened a database");
+        if !is_durable(config) {
+            tracing::warn!(
+                ?path,
+                "A power failure may lose recent commits with these settings"
+            );
+        }
+
+        Ok(Database {
+            inner: Arc::new(Inner {
+                reader: Worker::spawn("sqlite-reader", reader)?,
+                writer: Worker::spawn("sqlite-writer", writer)?,
+                writer_pragmas,
+                reader_pragmas,
+            }),
+        })
+    }
+
+    pub fn writer_pragmas(&self) -> &Pragmas {
+        &self.inner.writer_pragmas
+    }
+
+    pub fn reader_pragmas(&self) -> &Pragmas {
+        &self.inner.reader_pragmas
+    }
+
+    /// Runs `f` in a transaction.  `Ok` is returned only after the transaction has been committed.
+    /// The transaction is rolled back if `f` or the commit fails.
+    ///
+    /// Once the job has been accepted, it is run even if the returned future is dropped.
+    pub async fn write<T, F>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&Transaction<'_>) -> rusqlite::Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.inner
+            .writer
+            .run(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let value = f(&tx)?;
+                tx.commit()?;
+                Ok(value)
+            })
+            .await
+    }
+
+    /// Runs `f` on a consistent snapshot of the committed data.  It does not wait for writes in
+    /// the WAL mode.
+    pub async fn read<T, F>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&Transaction<'_>) -> rusqlite::Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.inner
+            .reader
+            .run(move |conn| {
+                let tx = conn.transaction()?;
+                Ok(f(&tx)?)
+            })
+            .await
+    }
+
+    /// Closes the database after the jobs which have been accepted are done.  Jobs sent after
+    /// this fail with [`Error::Closed`].
+    pub async fn close(&self) {
+        self.inner.reader.shutdown().await;
+        self.inner.writer.shutdown().await;
+    }
+}
+
+fn set_journal_mode(conn: &Connection, mode: SqliteJournalMode) -> Result<()> {
+    let requested = match mode {
+        SqliteJournalMode::Wal => "wal",
+        SqliteJournalMode::Delete => "delete",
+    };
+    let actual: String =
+        conn.pragma_update_and_check(None, "journal_mode", requested, |row| row.get(0))?;
+    if actual == requested {
+        Ok(())
+    } else {
+        Err(Error::JournalMode(actual))
+    }
+}
+
+fn set_connection_pragmas(
+    conn: &Connection,
+    synchronous: SqliteSynchronous,
+    cache_kib: i64,
+) -> rusqlite::Result<()> {
+    let synchronous = match synchronous {
+        SqliteSynchronous::Normal => "NORMAL",
+        SqliteSynchronous::Full => "FULL",
+        SqliteSynchronous::Extra => "EXTRA",
+    };
+    conn.pragma_update(None, "synchronous", synchronous)?;
+    conn.pragma_update(None, "cache_size", -cache_kib)
+}
+
+/// Whether a committed transaction survives a power failure.
+fn is_durable(config: &SqliteConfig) -> bool {
+    match config.journal_mode {
+        SqliteJournalMode::Wal => config.synchronous != SqliteSynchronous::Normal,
+        SqliteJournalMode::Delete => config.synchronous == SqliteSynchronous::Extra,
+    }
+}
 
 /// Logs the version and the compile options of the bundled SQLite library.
 ///
@@ -32,25 +232,199 @@ fn query_library_info() -> rusqlite::Result<(String, Vec<String>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use assert_matches::assert_matches;
     use tempfile::TempDir;
     use test_log::test;
+    use tokio::sync::oneshot;
 
-    #[test]
-    fn test_open_and_close_database_file() {
+    #[test(tokio::test)]
+    async fn test_write_and_read() {
         let temp_dir = TempDir::new().unwrap();
         let path = temp_dir.path().join("test.db");
 
-        let conn = Connection::open(&path).unwrap();
-        conn.execute_batch("CREATE TABLE t (v INTEGER); INSERT INTO t VALUES (1);")
-            .unwrap();
-        conn.close().unwrap();
+        let db = open(&path, SqliteJournalMode::Wal);
+        db.write(|tx| insert_record(tx, "1")).await.unwrap();
+        assert_eq!(db.read(|tx| count_records(tx)).await.unwrap(), 1);
+        db.close().await;
+
+        let db = open(&path, SqliteJournalMode::Wal);
+        assert_eq!(db.read(|tx| count_records(tx)).await.unwrap(), 1);
+        db.close().await;
+    }
+
+    #[test(tokio::test)]
+    async fn test_failed_job_is_rolled_back() {
+        let temp_dir = TempDir::new().unwrap();
+        let db = open(&temp_dir.path().join("test.db"), SqliteJournalMode::Wal);
+
+        let result = db
+            .write(|tx| {
+                insert_record(tx, "1")?;
+                insert_record(tx, "1") // violates the primary key
+            })
+            .await;
+        assert_matches!(result, Err(Error::Sqlite(_)));
+        assert_eq!(db.read(|tx| count_records(tx)).await.unwrap(), 0);
+
+        let result = db.read(|tx| insert_record(tx, "1")).await;
+        assert_matches!(result, Err(Error::Sqlite(_)), "the reader must not write");
+    }
+
+    #[test(tokio::test)]
+    async fn test_commit_failure_is_returned() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("test.db");
+        let db = open(&path, SqliteJournalMode::Delete);
+        db.write(|tx| {
+            tx.busy_timeout(Duration::from_millis(10))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        // A reader in another connection blocks COMMIT in a rollback journal mode.
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN").unwrap();
+        count_records(&other).unwrap();
+
+        let result = db.write(|tx| insert_record(tx, "1")).await;
+        assert_matches!(result, Err(Error::Sqlite(err)) => {
+            assert_eq!(err.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy));
+        });
+
+        other.execute_batch("COMMIT").unwrap();
+        assert_eq!(db.read(|tx| count_records(tx)).await.unwrap(), 0);
+        db.write(|tx| insert_record(tx, "2")).await.unwrap();
+        assert_eq!(db.read(|tx| count_records(tx)).await.unwrap(), 1);
+    }
+
+    // The runtime of this test has only one thread.  It would not finish if a write ran on it.
+    #[test(tokio::test)]
+    async fn test_slow_write_does_not_block_async_tasks() {
+        let temp_dir = TempDir::new().unwrap();
+        let db = open(&temp_dir.path().join("test.db"), SqliteJournalMode::Wal);
+
+        let (started, release, write) = blocked_write(&db);
+        started.await.unwrap();
+
+        // Reads don't wait for the write either.
+        assert_eq!(db.read(|tx| count_records(tx)).await.unwrap(), 0);
+
+        release.send(()).unwrap();
+        write.await.unwrap().unwrap();
+        assert_eq!(db.read(|tx| count_records(tx)).await.unwrap(), 1);
+    }
+
+    #[test(tokio::test)]
+    async fn test_close_does_accepted_writes() {
+        const NUM_WRITES: usize = 10;
+
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("test.db");
+        let db = open(&path, SqliteJournalMode::Wal);
+
+        let (started, release, first) = blocked_write(&db);
+        started.await.unwrap();
+        let mut writes = vec![first];
+        for n in 0..NUM_WRITES {
+            let db = db.clone();
+            writes.push(tokio::spawn(async move {
+                db.write(move |tx| insert_record(tx, &format!("queued-{n}")))
+                    .await
+            }));
+        }
+        while db.inner.writer.queued() < NUM_WRITES {
+            tokio::task::yield_now().await;
+        }
+
+        let close = tokio::spawn({
+            let db = db.clone();
+            async move { db.close().await }
+        });
+        release.send(()).unwrap();
+        close.await.unwrap();
 
         let conn = Connection::open(&path).unwrap();
-        let v: i64 = conn
-            .query_row("SELECT v FROM t", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(v, 1);
-        conn.close().unwrap();
+        assert_eq!(count_records(&conn).unwrap(), 1 + NUM_WRITES as i64);
+        for write in writes {
+            write.await.unwrap().unwrap();
+        }
+        let result = db.write(|tx| insert_record(tx, "late")).await;
+        assert_matches!(result, Err(Error::Closed));
+        assert_matches!(db.read(|tx| count_records(tx)).await, Err(Error::Closed));
+    }
+
+    #[test(tokio::test)]
+    async fn test_drop_does_accepted_writes() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("test.db");
+        let db = open(&path, SqliteJournalMode::Wal);
+
+        let (started, release, write) = blocked_write(&db);
+        started.await.unwrap();
+        // The job stays accepted after the caller gives up.
+        write.abort();
+        assert!(write.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+        drop(db);
+
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(count_records(&conn).unwrap(), 1);
+    }
+
+    #[test(tokio::test)]
+    async fn test_pragmas() {
+        let temp_dir = TempDir::new().unwrap();
+        for (journal_mode, synchronous, expected) in [
+            (
+                SqliteJournalMode::Wal,
+                SqliteSynchronous::Normal,
+                ("wal", 1),
+            ),
+            (SqliteJournalMode::Wal, SqliteSynchronous::Full, ("wal", 2)),
+            (
+                SqliteJournalMode::Delete,
+                SqliteSynchronous::Extra,
+                ("delete", 3),
+            ),
+        ] {
+            let config = SqliteConfig {
+                journal_mode,
+                synchronous,
+                cache_size: 8 * 1024 * 1024,
+            };
+            // The same file, so that the journal mode of an existing database is changed.
+            let db = Database::open(&temp_dir.path().join("test.db"), &config).unwrap();
+            let expected = Pragmas {
+                journal_mode: expected.0.to_string(),
+                synchronous: expected.1,
+                cache_size: -4096,
+            };
+            assert_eq!(db.writer_pragmas(), &expected);
+            assert_eq!(db.reader_pragmas(), &expected);
+            db.close().await;
+        }
+    }
+
+    #[test]
+    fn test_is_durable() {
+        use SqliteJournalMode::*;
+        use SqliteSynchronous::*;
+        for (journal_mode, synchronous, expected) in [
+            (Wal, Normal, false),
+            (Wal, Full, true),
+            (Wal, Extra, true),
+            (Delete, Normal, false),
+            (Delete, Full, false),
+            (Delete, Extra, true),
+        ] {
+            let config = SqliteConfig {
+                journal_mode,
+                synchronous,
+                ..Default::default()
+            };
+            assert_eq!(is_durable(&config), expected, "{config:?}");
+        }
     }
 
     #[test]
@@ -58,5 +432,50 @@ mod tests {
         let (version, compile_options) = query_library_info().unwrap();
         assert_eq!(version, rusqlite::version());
         assert!(!compile_options.is_empty());
+    }
+
+    fn open(path: &Path, journal_mode: SqliteJournalMode) -> Database {
+        let config = SqliteConfig {
+            journal_mode,
+            synchronous: SqliteSynchronous::Extra,
+            ..Default::default()
+        };
+        Database::open(path, &config).unwrap()
+    }
+
+    fn insert_record(conn: &Connection, id: &str) -> rusqlite::Result<()> {
+        conn.execute(
+            "INSERT INTO records (id, program_id, status, start_time, data) \
+             VALUES (?1, 1, 'finished', 0, '{}')",
+            [id],
+        )?;
+        Ok(())
+    }
+
+    fn count_records(conn: &Connection) -> rusqlite::Result<i64> {
+        conn.query_row("SELECT count(*) FROM records", [], |row| row.get(0))
+    }
+
+    /// A write which stays in its transaction until it is released.
+    fn blocked_write(
+        db: &Database,
+    ) -> (
+        oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+        tokio::task::JoinHandle<Result<()>>,
+    ) {
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let db = db.clone();
+        let write = tokio::spawn(async move {
+            db.write(move |tx| {
+                insert_record(tx, "blocked")?;
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+                Ok(())
+            })
+            .await
+        });
+        (started_rx, release_tx, write)
     }
 }
