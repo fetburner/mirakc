@@ -1,4 +1,5 @@
 mod content_source;
+mod import;
 mod sha256;
 mod store;
 
@@ -574,6 +575,33 @@ impl<T, E, O> RecordingManager<T, E, O> {
         }
     }
 
+    async fn report_mismatches<C: Spawn>(&mut self, ctx: &C) {
+        // Broken records are reported by `check_records()`.
+        let contents: HashSet<PathBuf> = match self.load_records().await {
+            Ok(records) => records
+                .into_iter()
+                .filter_map(|(_, record)| record.ok())
+                .map(|record| make_content_path(&self.config, &record).unwrap())
+                .collect(),
+            Err(err) => {
+                tracing::error!(%err, "Failed to load records");
+                return;
+            }
+        };
+        let basedir = self.config.recording.basedir.clone().unwrap();
+        let records_dir = self.config.recording.records_dir.clone().unwrap();
+        let since = std::time::SystemTime::now();
+        // Walking `basedir` may take a long time.
+        ctx.spawn_task(async move {
+            let mismatches = tokio::task::spawn_blocking(move || {
+                import::find_mismatches(&basedir, &records_dir, &contents, since)
+            });
+            if let Ok(mismatches) = mismatches.await {
+                mismatches.report();
+            }
+        });
+    }
+
     // Returns requests for the records whose SHA-256 has not yet been calculated.
     async fn check_records(&mut self) -> Vec<CalculateSha256> {
         debug_assert!(self.config.recording.is_records_api_enabled());
@@ -676,6 +704,10 @@ where
             return;
         }
 
+        // Only for what has not been imported yet.
+        if let Err(err) = import::import(&mut self.store, &self.config).await {
+            tracing::error!(%err, "Failed to import JSON files");
+        }
         self.load_schedules().await;
         self.recover_interrupted_recordings(ctx).await;
         self.rebuild_queue();
@@ -683,6 +715,7 @@ where
 
         if self.config.recording.is_records_api_enabled() {
             let calculator = self.sha256_calculator.clone().unwrap();
+            self.report_mismatches(ctx).await;
             let requests = self.check_records().await;
             // Don't wait for them here.  `Sha256Calculator` sends the results back to this actor,
             // which cannot receive them until this method returns.
