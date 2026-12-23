@@ -100,6 +100,8 @@ pub struct RecordingManager<T, E, O> {
     timer_token: Option<CancellationToken>,
     // Set while the schedules or records in memory have not been saved and a retry is waiting.
     save_retry_token: Option<CancellationToken>,
+    // Set if the schedules file exists but cannot be loaded.  It's renamed before saving.
+    unreadable_schedules: bool,
     // Records which have not been saved.
     unsaved_records: IndexMap<RecordId, UnsavedRecord>,
     // Events about changes which may not have been saved.  They are sent after everything is saved,
@@ -135,6 +137,7 @@ impl<T, E, O> RecordingManager<T, E, O> {
             recorders: Default::default(),
             timer_token: None,
             save_retry_token: None,
+            unreadable_schedules: false,
             unsaved_records: Default::default(),
             pending_events: Default::default(),
             listed_services: Default::default(),
@@ -187,9 +190,32 @@ impl<T, E, O> RecordingManager<T, E, O> {
                 }
             }
             Err(err) => {
-                tracing::warn!(%err, ?path, "Failed to load");
+                tracing::error!(%err, ?path, "Failed to load");
+                self.unreadable_schedules = true;
             }
         }
+    }
+
+    // Saving schedules must not destroy the file which could not be loaded.  Someone may be able to
+    // recover the schedules from it.
+    fn preserve_unreadable_schedules(&mut self, path: &Path) -> Result<(), Error> {
+        let extension = format!("json.unreadable-{}", Jst::now().timestamp_millis());
+        let preserved = path.with_extension(extension);
+        match std::fs::rename(path, &preserved) {
+            Ok(_) => tracing::warn!(
+                ?path,
+                ?preserved,
+                "Preserved the file which cannot be loaded"
+            ),
+            // Someone has removed it.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+            Err(err) => {
+                tracing::error!(%err, ?path, "Failed to preserve the file which cannot be loaded");
+                return Err(Error::SaveFailed("schedules"));
+            }
+        }
+        self.unreadable_schedules = false;
+        Ok(())
     }
 
     fn save_schedules(&mut self) -> Result<(), Error> {
@@ -197,6 +223,10 @@ impl<T, E, O> RecordingManager<T, E, O> {
             Some(path) => path,
             None => return Ok(()),
         };
+
+        if self.unreadable_schedules {
+            self.preserve_unreadable_schedules(&path)?;
+        }
 
         let schedules = self
             .schedules
