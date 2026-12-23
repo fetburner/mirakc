@@ -411,6 +411,8 @@ def check_consistency(m, program_id):
 def record_start_fault(m, fault):
     m.start()
     [program_id] = m.new_programs()
+    # A new subscriber receives `recording.record-saved` for each of the existing records.
+    existing = set(m.records())
     events = Events(m.args.port)
     with m.fault(fault) as injection:
         status = m.start_recording(program_id)
@@ -418,7 +420,8 @@ def record_start_fault(m, fault):
         recorders = m.recorders()
         records = m.records_of(program_id)
         schedule = m.schedules().get(program_id)
-        saved = events.of("recording.record-saved")
+        saved = [e for e in events.of("recording.record-saved")
+                 if e["recordId"] not in existing]
     injection.require()
     violations = []
     if status is not None and status < 300:
@@ -458,7 +461,7 @@ def record_stop_fault(m, fault):
         events.wait("recording.stopped", "recording.record-broken", timeout=5)
         time.sleep(0.5)
         saved = [e for e in events.of("recording.record-saved")
-                 if e.get("recordingStatus") == "finished"]
+                 if e["recordId"] == record["id"] and e["recordingStatus"] == "finished"]
         stopped = events.of("recording.stopped")
         broken = events.of("recording.record-broken")
     injection.require()
