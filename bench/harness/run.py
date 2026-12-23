@@ -696,6 +696,10 @@ SMOKE = dict(
 )
 
 
+def current_minute():
+    return int(time.time() // 60 * 60 * 1000)
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--binary", required=True, help="path to a mirakc binary")
@@ -708,6 +712,10 @@ def parse_args(argv=None):
     parser.add_argument(
         "--base-time", type=int,
         help="of the fixture; pass the same value to every configuration being compared",
+    )
+    parser.add_argument(
+        "--refresh-base-time", action="store_true",
+        help="give each run a fixture of the current time, for runs which take hours in total",
     )
     parser.add_argument("--size", choices=["small", "full"], default="full")
     parser.add_argument("--schedules", type=int, default=100)
@@ -734,8 +742,10 @@ def parse_args(argv=None):
         for key, value in SMOKE.items():
             if getattr(args, key) == parser.get_default(key):
                 setattr(args, key, value)
+    if args.refresh_base_time and args.base_time is not None:
+        parser.error("--base-time and --refresh-base-time cannot be used together")
     if args.base_time is None:
-        args.base_time = int(time.time() // 60 * 60 * 1000)
+        args.base_time = current_minute()
     args.binary = str(Path(args.binary).resolve())
     return args
 
@@ -749,7 +759,7 @@ def main():
     )
     out = Path(args.out) if args.out else default_out
     out.mkdir(parents=True, exist_ok=True)
-    workdir = Path(args.workdir) if args.workdir else Path(tempfile.gettempdir())
+    workdir = Path(args.workdir or tempfile.gettempdir()).resolve()
     workdir = Path(tempfile.mkdtemp(prefix="mirakc-bench-", dir=workdir))
     # The same path in every trial, so that the fixture is the same bytes.
     root = workdir / "fixture"
@@ -766,6 +776,10 @@ def main():
         )
         (out / "env.json").write_text(json.dumps(env, indent=2) + "\n")
         for run in range(args.runs):
+            if args.refresh_base_time:
+                args.base_time = current_minute()
+                env["fixture"].setdefault("base_time_of_runs", []).append(args.base_time)
+                (out / "env.json").write_text(json.dumps(env, indent=2) + "\n")
             for trial in range(args.startup_trials):
                 startup_trial(args, root, results, run, trial)
             api_run(args, root, results, run)

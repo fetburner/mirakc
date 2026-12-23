@@ -441,7 +441,7 @@ def main():
     default_out = HARNESS.parent / "results" / "adhoc" / f"{stamp}-rec-{args.label}-{args.env_name}"
     out = Path(args.out) if args.out else default_out
     out.mkdir(parents=True, exist_ok=True)
-    workdir = Path(args.workdir) if args.workdir else Path(tempfile.gettempdir())
+    workdir = Path(args.workdir or tempfile.gettempdir()).resolve()
     workdir = Path(tempfile.mkdtemp(prefix="mirakc-rec-", dir=workdir))
     root = workdir / "fixture"
     results = run.Results(out)

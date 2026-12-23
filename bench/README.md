@@ -67,6 +67,29 @@ fixture を作る途中で、現行の main に次の 2 つを確認した。
   応答しなくなる（300 件では起きず、500 件で起きた）。EPG の API は応答する。
   `--unhashed 600 --records 1000` で再現する。
 
+## ベースラインの計測（実機）
+
+x86_64 の Linux の実機で、構成 A（`29aabd9`）の
+[#25](https://github.com/fetburner/mirakc/issues/25) の計測をまとめて実行する。
+
+```console
+$ sudo python3 bench/baseline.py
+```
+
+- 要るもの: Python 3.11 以上、`git`、`strace`、`findmnt`、C コンパイラ、`rustup`。
+  `mirakc-arib` は要らない。
+- mirakc のビルドは sudo を実行した利用者で行う。toolchain 1.100.1 がなければ `rustup` が入れる。
+- root は、page cache を落とすのと、cgroup でメモリを制限するのに使う。
+- 保存の時間を測るので、repository はローカルのディスクに置く。実行中は、ほかの mirakc などの
+  負荷を止める。ポート 40999 を使う。
+- 4 コアの仮想マシンでの目安は約 3 時間半。はじめに数分の確認を行い、問題があればそこで止まる。
+- 途中で失敗した場合は、同じコマンドで残りだけを実行する。
+- 結果は `bench/results/25/<日時>-A-<環境名>/` にできる。環境名は、メモリの制限なしと 256 MiB の
+  それぞれで API と起動（`x86_64`、`x86_64-mem256m`）と録画の並走（`x86_64-rec`、
+  `x86_64-rec-mem256m`）、それに system call の回数（`x86_64-syscalls`）。
+- `env.json` に、CPU、メモリ、カーネル、ディスクの情報が入る。
+- 作業用のファイルは `bench/.work/` に置く。終わったら消してよい（`git worktree prune` も行う）。
+
 ## ハーネス
 
 mirakc のバイナリのパスを受け取り、起動、API の負荷、計測、集計を行う。コマンドライン、設定
