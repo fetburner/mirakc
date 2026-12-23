@@ -116,6 +116,41 @@ fn test_save_and_load() {
 }
 
 #[test(tokio::test)]
+async fn test_unreadable_schedules_file_is_preserved() {
+    let now = Jst::now();
+
+    let temp_dir = TempDir::new().unwrap();
+    let config = config_for_test(temp_dir.path());
+    let path = make_schedules_path(&config).unwrap();
+    std::fs::write(&path, b"[{").unwrap();
+
+    let mut manager = recording_manager!(config.clone());
+    manager.load_schedules();
+    manager
+        .add_schedule(recording_schedule!(
+            RecordingScheduleState::Scheduled,
+            program!((0, 1, 1), now + Duration::try_hours(1).unwrap(), "1h"),
+            service!((0, 1), "sv", channel_gr!("ch", "ch")),
+            recording_options!("1.m2ts", 0)
+        ))
+        .unwrap();
+    manager.save_schedules().unwrap();
+    // Only the first saving preserves the file.
+    manager.save_schedules().unwrap();
+
+    let pattern = format!("{}.unreadable-*", path.to_str().unwrap());
+    let preserved = glob::glob(&pattern)
+        .unwrap()
+        .map(|path| std::fs::read(path.unwrap()).unwrap())
+        .collect_vec();
+    assert_eq!(preserved, [b"[{".to_vec()]);
+
+    let mut manager = recording_manager!(config);
+    manager.load_schedules();
+    assert_eq!(manager.schedules.len(), 1);
+}
+
+#[test(tokio::test)]
 async fn test_requests_fail_if_schedules_cannot_be_saved() {
     let now = Jst::now();
 
