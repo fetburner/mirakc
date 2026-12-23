@@ -259,6 +259,79 @@ async fn test_retry_to_save_schedules() {
     }
 }
 
+// The file has already been replaced when its directory cannot be synced.
+#[test(tokio::test)]
+async fn test_rejected_requests_are_not_left_in_schedules_file() {
+    let now = Jst::now();
+
+    let temp_dir = TempDir::new().unwrap();
+    let config = config_for_test(temp_dir.path());
+    let schedule = |eid: u16, state| {
+        recording_schedule!(
+            state,
+            program!((0, 1, eid), now + Duration::try_hours(1).unwrap(), "1h"),
+            service!((0, 1), "sv", channel_gr!("ch", "ch")),
+            recording_options!(format!("{eid}.m2ts"), 0)
+        )
+    };
+
+    let mut manager = recording_manager!(config.clone());
+    manager
+        .add_schedule(schedule(1, RecordingScheduleState::Scheduled))
+        .unwrap();
+    manager
+        .history
+        .push(schedule(2, RecordingScheduleState::Finished));
+    manager.save_schedules().unwrap();
+
+    let assert_unchanged = || {
+        let mut manager = recording_manager!(config.clone());
+        manager.load_schedules();
+        assert_eq!(manager.schedules.len(), 1);
+        assert!(manager.schedules.contains_key(&(0, 1, 1).into()));
+        assert_eq!(manager.history.len(), 1);
+    };
+
+    let system = System::new();
+    {
+        let manager = system.spawn_actor(recording_manager!(config.clone())).await;
+        file_util::test_hooks::fail_to_sync_dir(true);
+
+        let new_schedule = || schedule(3, RecordingScheduleState::Scheduled);
+        let result = manager
+            .call(AddRecordingSchedule {
+                schedule: new_schedule(),
+            })
+            .await;
+        assert_matches!(result, Ok(Err(Error::SaveFailed(_))));
+        assert_unchanged();
+
+        let result = manager
+            .call(StartRecording {
+                schedule: new_schedule(),
+            })
+            .await;
+        assert_matches!(result, Ok(Err(Error::SaveFailed(_))));
+        assert_unchanged();
+
+        let program_id = ProgramId::from((0, 1, 1));
+        let result = manager.call(RemoveRecordingSchedule { program_id }).await;
+        assert_matches!(result, Ok(Err(Error::SaveFailed(_))));
+        assert_unchanged();
+
+        let target = RemovalTarget::All;
+        let result = manager.call(RemoveRecordingSchedules { target }).await;
+        assert_matches!(result, Ok(Err(Error::SaveFailed(_))));
+        assert_unchanged();
+
+        let result = manager.call(DeleteRecordingHistory).await;
+        assert_matches!(result, Ok(Err(Error::SaveFailed(_))));
+        assert_unchanged();
+
+        file_util::test_hooks::fail_to_sync_dir(false);
+    }
+}
+
 /// Makes saving of schedules fail until the returned directory is removed.
 fn break_schedules_file(config: &Config) -> std::path::PathBuf {
     // The file is replaced with `<path>.new`, which cannot be created over a directory.

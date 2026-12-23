@@ -209,6 +209,9 @@ impl<T, E, O> RecordingManager<T, E, O> {
 
     // Used for changes which mirakc makes by itself.  They cannot be rejected, so the saving is
     // retried until it succeeds.  Requests from clients are rejected instead.
+    //
+    // Also used after rejecting a request, because the file may have been replaced with the
+    // rejected change before the saving failed.  See `file_util::save_data()`.
     fn save_schedules_or_retry<C>(&mut self, ctx: &C)
     where
         C: Spawn + EmitterFactory<SaveSchedules>,
@@ -665,6 +668,7 @@ where
         self.add_schedule(msg.schedule)?;
         if let Err(err) = self.save_schedules() {
             self.schedules.remove(&program_id);
+            self.save_schedules_or_retry(ctx);
             return Err(err);
         }
         // TODO: `schedule` should be updated before adding it.
@@ -777,6 +781,7 @@ where
             Some(schedule) => {
                 if let Err(err) = self.save_schedules() {
                     self.schedules.insert(program_id, schedule);
+                    self.save_schedules_or_retry(ctx);
                     return Err(err);
                 }
                 // Stop it only after the removal is saved, because it cannot be undone.
@@ -870,6 +875,7 @@ where
         if let Err(err) = self.save_schedules() {
             let removed = removed.into_iter().map(|s| (s.program.id, s));
             self.schedules.extend(removed);
+            self.save_schedules_or_retry(ctx);
             return Err(err);
         }
         // Stop them only after the removal is saved, because it cannot be undone.
@@ -1004,12 +1010,13 @@ where
     async fn handle(
         &mut self,
         _msg: DeleteRecordingHistory,
-        _ctx: &mut Context<Self>,
+        ctx: &mut Context<Self>,
     ) -> <DeleteRecordingHistory as Message>::Reply {
         tracing::debug!(msg.name = "DeleteRecordingHistory");
         let history = std::mem::take(&mut self.history);
         if let Err(err) = self.save_schedules() {
             self.history = history;
+            self.save_schedules_or_retry(ctx);
             return Err(err);
         }
         Ok(())
@@ -1127,6 +1134,7 @@ where
         // Don't start recording unless the schedule is saved.
         if let Err(err) = self.save_schedules() {
             self.schedules.remove(&program_id);
+            self.save_schedules_or_retry(ctx);
             return Err(err);
         }
         self.start_recording(program_id, ctx.address().clone(), ctx)
