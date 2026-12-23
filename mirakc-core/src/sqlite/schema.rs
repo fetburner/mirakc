@@ -5,7 +5,7 @@ use super::Error;
 use super::Result;
 
 /// Stored in `PRAGMA user_version`.  0 means a new database.
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
 
 // Columns other than `data` exist for searches.  `data` holds the whole object as JSON.
 const SCHEMA: &str = "
@@ -48,7 +48,12 @@ CREATE INDEX records_status ON records (status);
 CREATE INDEX records_start_time ON records (start_time);
 ";
 
-/// Creates the tables in a new database.
+// Added in the version 2: the JSON files which have been imported.
+const IMPORTS_SCHEMA: &str = "
+CREATE TABLE imports (name TEXT PRIMARY KEY) STRICT;
+";
+
+/// Creates the tables in a new database, or upgrades an old one.
 pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -56,10 +61,12 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
         VERSION => return Ok(()),
         0 => {
             tx.execute_batch(SCHEMA)?;
-            tx.pragma_update(None, "user_version", VERSION)?;
+            tx.execute_batch(IMPORTS_SCHEMA)?;
         }
+        1 => tx.execute_batch(IMPORTS_SCHEMA)?,
         _ => return Err(Error::UnsupportedSchema(version)),
     }
+    tx.pragma_update(None, "user_version", VERSION)?;
     tx.commit()?;
     Ok(())
 }
@@ -84,6 +91,16 @@ mod tests {
             migrate(&mut conn),
             Err(Error::UnsupportedSchema(version)) => assert_eq!(version, VERSION + 1)
         );
+    }
+
+    #[test]
+    fn test_upgrade() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        migrate(&mut conn).unwrap();
+        conn.execute("INSERT INTO imports (name) VALUES ('a')", [])
+            .unwrap();
     }
 
     #[test]

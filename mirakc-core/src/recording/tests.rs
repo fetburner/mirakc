@@ -3190,6 +3190,243 @@ async fn test_started_calculates_sha256_of_records() {
 
 // The mailbox of an actor holds 256 messages, and RecordingManager and Sha256Calculator send
 // messages to each other while records without SHA-256 are processed at startup.
+/// Writes JSON files of the previous storage and returns the records in them.
+fn write_json_files(config: &Arc<Config>) -> Vec<Record> {
+    let now = Jst::now();
+    let schedules: Vec<RecordingSchedule> = [
+        (RecordingScheduleState::Scheduled, 1),
+        (RecordingScheduleState::Recording, 2),
+        (RecordingScheduleState::Finished, 3),
+    ]
+    .into_iter()
+    .map(|(state, eid)| {
+        recording_schedule!(
+            state,
+            program!((0, 1, eid), now, "1h"),
+            service!((0, 1), "sv", channel_gr!("ch", "ch")),
+            recording_options!(format!("{eid}.m2ts"), 0)
+        )
+    })
+    .collect();
+    let basedir = config.recording.basedir.as_ref().unwrap();
+    std::fs::write(
+        basedir.join("schedules.v1.json"),
+        serde_json::to_vec(&schedules).unwrap(),
+    )
+    .unwrap();
+
+    let records = vec![record!(finished: "a"), record!(finished: "b")];
+    for record in &records {
+        write_record_file(
+            config,
+            record.id.value(),
+            &serde_json::to_string(record).unwrap(),
+        );
+    }
+    write_record_file(config, "broken", "{");
+    records
+}
+
+fn write_record_file(config: &Config, id: &str, data: &str) {
+    let records_dir = config.recording.records_dir.as_ref().unwrap();
+    std::fs::write(records_dir.join(format!("{id}.record.json")), data).unwrap();
+}
+
+fn read_dir_files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .map(|path| (path.clone(), std::fs::read(path).unwrap()))
+        .collect();
+    files.sort();
+    files
+}
+
+fn saved_counts(config: &Config) -> [i64; 4] {
+    let conn = connect_database(config);
+    ["schedules", "history", "records", "imports"].map(|table| {
+        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+    })
+}
+
+#[test(tokio::test)]
+async fn test_import() {
+    let temp_dir = TempDir::new().unwrap();
+    let config = config_for_test(temp_dir.path());
+    let records = write_json_files(&config);
+    let files = |config: &Config| {
+        (
+            read_dir_files(config.recording.basedir.as_ref().unwrap()),
+            read_dir_files(config.recording.records_dir.as_ref().unwrap()),
+        )
+    };
+    let original_files = files(&config);
+    let broken = config
+        .recording
+        .records_dir
+        .as_ref()
+        .unwrap()
+        .join("broken.record.json");
+
+    let mut manager = recording_manager!(config.clone());
+    let summary = import::import(&mut manager.store, &config).await.unwrap();
+    assert_eq!(
+        summary,
+        import::Summary {
+            schedules: 3,
+            records: 2,
+            broken: vec![broken.clone()],
+        }
+    );
+    manager.load_schedules().await;
+    assert_eq!(manager.schedules.len(), 2);
+    assert_eq!(
+        manager.schedules[&(0, 1, 2).into()].state,
+        RecordingScheduleState::Recording
+    );
+    assert_eq!(saved_counts(&config), [2, 1, 2, 3]);
+    for record in &records {
+        let saved = saved_record(&config, record.id.value()).unwrap();
+        assert_eq!(
+            serde_json::to_value(saved).unwrap(),
+            serde_json::to_value(record).unwrap()
+        );
+    }
+    let ids: Vec<_> = manager
+        .query_records()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(record, _)| record.id.value().to_string())
+        .collect();
+    assert_eq!(ids, ["a", "b"]);
+    assert_eq!(files(&config), original_files);
+
+    // Nothing changes on the second run, even after a record has been removed.
+    manager
+        .store
+        .delete_record(&config, &RecordId::from("a".to_string()))
+        .await
+        .unwrap();
+    let summary = import::import(&mut manager.store, &config).await.unwrap();
+    assert_eq!(
+        summary,
+        import::Summary {
+            broken: vec![broken],
+            ..Default::default()
+        }
+    );
+    assert_eq!(saved_counts(&config), [2, 1, 1, 3]);
+
+    // A repaired file is imported.
+    write_record_file(
+        &config,
+        "broken",
+        &serde_json::to_string(&record!(finished: "broken")).unwrap(),
+    );
+    let summary = import::import(&mut manager.store, &config).await.unwrap();
+    assert_eq!(
+        summary,
+        import::Summary {
+            records: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(saved_counts(&config), [2, 1, 2, 4]);
+}
+
+// Runs itself in another process, which is killed before the transaction is committed.
+#[test(tokio::test)]
+async fn test_import_again_after_killed() {
+    const DIR: &str = "MIRAKC_TEST_IMPORT_DIR";
+    let config_of = |dir: &Path| {
+        let mut config = Config::default();
+        config.recording.basedir = Some(dir.join(RECORDING_DIR));
+        config.recording.records_dir = Some(dir.join(RECORDS_DIR));
+        Arc::new(config)
+    };
+
+    if let Some(dir) = std::env::var_os(DIR) {
+        let config = config_of(Path::new(&dir));
+        let mut manager = recording_manager!(config.clone());
+        import::import(&mut manager.store, &config).await.unwrap();
+        return;
+    }
+
+    let temp_dir = TempDir::new().unwrap();
+    write_json_files(&config_for_test(temp_dir.path()));
+    let config = config_of(temp_dir.path());
+
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "recording::tests::test_import_again_after_killed",
+        ])
+        .env(DIR, temp_dir.path())
+        .env("MIRAKC_TEST_KILL_IMPORT", "1")
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        Some(libc::SIGKILL)
+    );
+    assert_eq!(saved_counts(&config), [0, 0, 0, 0]);
+
+    let mut manager = recording_manager!(config.clone());
+    let summary = import::import(&mut manager.store, &config).await.unwrap();
+    assert_eq!((summary.schedules, summary.records), (3, 2));
+    assert_eq!(saved_counts(&config), [2, 1, 2, 3]);
+}
+
+#[test]
+fn test_find_mismatches() {
+    let temp_dir = TempDir::new().unwrap();
+    let basedir = temp_dir.path().to_owned();
+    let records_dir = basedir.join("records");
+    std::fs::create_dir(&records_dir).unwrap();
+    std::fs::create_dir(basedir.join("sub")).unwrap();
+    for name in [
+        "a.m2ts",
+        "a.m2ts.log",
+        "sub/b.m2ts",
+        "sub/unknown.m2ts",
+        "unknown.m2ts.log",
+        "schedules.v1.json",
+        "mirakc.sqlite3",
+        "mirakc.sqlite3-wal",
+        "records/a.record.json",
+        "records/unknown",
+    ] {
+        std::fs::write(basedir.join(name), "").unwrap();
+    }
+    let contents: HashSet<PathBuf> = ["a.m2ts", "sub/b.m2ts", "sub/missing.m2ts"]
+        .into_iter()
+        .map(|name| basedir.join(name))
+        .collect();
+    let now = std::time::SystemTime::now();
+
+    let mismatches = import::find_mismatches(&basedir, &records_dir, &contents, now);
+    assert_eq!(mismatches.missing, [basedir.join("sub/missing.m2ts")]);
+    assert_eq!(
+        mismatches.unreferenced,
+        [
+            basedir.join("records/unknown"),
+            basedir.join("sub/unknown.m2ts"),
+            basedir.join("unknown.m2ts.log"),
+        ]
+    );
+
+    // Files which are being written are ignored.
+    let past = now - std::time::Duration::from_secs(3600);
+    let mismatches = import::find_mismatches(&basedir, &records_dir, &contents, past);
+    assert!(mismatches.unreferenced.is_empty());
+}
+
 #[test(tokio::test)]
 async fn test_started_with_many_records_without_sha256() {
     let temp_dir = TempDir::new().unwrap();

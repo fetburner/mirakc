@@ -362,6 +362,45 @@ impl Store {
         Ok(())
     }
 
+    /// The names of the JSON files which have been imported.
+    pub async fn imported(&mut self, config: &Config) -> Result<HashSet<String>, StoreError> {
+        let db = self.records_database(config)?;
+        let names = db.read(|tx| select(tx, "SELECT name FROM imports")).await?;
+        Ok(names.into_iter().collect())
+    }
+
+    /// Adds what has been read from the JSON files named `names`.  What already exists is kept.
+    pub async fn import(
+        &mut self,
+        config: &Config,
+        schedules: &[RecordingSchedule],
+        records: &[Record],
+        names: Vec<String>,
+    ) -> Result<(), StoreError> {
+        let db = self.records_database(config)?;
+        let (done, not_done): (Vec<_>, Vec<_>) = schedules.iter().partition(|s| s.is_done());
+        let history = done
+            .into_iter()
+            .map(Row::new)
+            .collect::<Result<Vec<_>, _>>()?;
+        let schedules = not_done
+            .into_iter()
+            .map(Row::new)
+            .collect::<Result<Vec<_>, _>>()?;
+        let records = records
+            .iter()
+            .map(RecordRow::new)
+            .collect::<Result<Vec<_>, _>>()?;
+        db.write(move |tx| {
+            import(tx, &schedules, &history, &records, &names)?;
+            #[cfg(test)]
+            test_hooks::kill_before_commit();
+            Ok(())
+        })
+        .await?;
+        Ok(())
+    }
+
     pub async fn close(&mut self) {
         if let State::Open(ref db) = self.state {
             db.close().await;
@@ -543,6 +582,55 @@ fn write(
     Ok(rows)
 }
 
+fn import(
+    tx: &Transaction<'_>,
+    schedules: &[Row],
+    history: &[Row],
+    records: &[RecordRow],
+    names: &[String],
+) -> rusqlite::Result<()> {
+    let mut insert = tx.prepare(
+        "INSERT OR IGNORE INTO schedules (program_id, state, start_at, priority, data) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    for row in schedules {
+        insert.execute(params![
+            row.program_id,
+            row.state,
+            row.start_at,
+            row.priority,
+            row.data,
+        ])?;
+    }
+
+    let mut insert = tx.prepare(
+        "INSERT INTO history (program_id, state, start_at, data) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for row in history {
+        insert.execute(params![row.program_id, row.state, row.start_at, row.data])?;
+    }
+
+    let mut insert = tx.prepare(
+        "INSERT OR IGNORE INTO records (id, program_id, status, start_time, data) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    for row in records {
+        insert.execute(params![
+            row.id,
+            row.program_id,
+            row.status,
+            row.start_time,
+            row.data,
+        ])?;
+    }
+
+    let mut insert = tx.prepare("INSERT OR IGNORE INTO imports (name) VALUES (?1)")?;
+    for name in names {
+        insert.execute([name])?;
+    }
+    Ok(())
+}
+
 fn select(tx: &Transaction<'_>, sql: &str) -> rusqlite::Result<Vec<String>> {
     tx.prepare(sql)?.query_map([], |row| row.get(0))?.collect()
 }
@@ -557,4 +645,15 @@ fn parse(rows: Vec<String>) -> impl Iterator<Item = RecordingSchedule> {
                 None
             }
         })
+}
+
+#[cfg(test)]
+mod test_hooks {
+    // Kills the process with the transaction of an import left open.
+    pub(super) fn kill_before_commit() {
+        if std::env::var_os("MIRAKC_TEST_KILL_IMPORT").is_some() {
+            // SAFETY: `raise()` has no precondition.
+            unsafe { libc::raise(libc::SIGKILL) };
+        }
+    }
 }

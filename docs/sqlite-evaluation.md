@@ -80,12 +80,14 @@ A はこの契約を満たす前提ではない。A の違反は #24 の結果�
 
 予約、予約の履歴、record は `<recording.basedir>/mirakc.sqlite3` に置く（[#28](https://github.com/fetburner/mirakc/issues/28)、
 [#29](https://github.com/fetburner/mirakc/issues/29)）。
-JSON の `schedules.v1.json` は読み書きせず、取り込みもしない。`basedir` を指定しない場合は保存しない。
+JSON の `schedules.v1.json` は取り込むときに読むだけで、書かない。`basedir` を指定しない場合は
+保存しない。
 録画キューは DB から読まず、これまでどおりメモリ上の `BinaryHeap` で持つ。予約はすべてメモリに
 あり、DB の保存に失敗しても録画の判断を続ける必要があるためである。
 
 予約と record の変更は 1 つのトランザクションで保存し、イベントは commit の後に送る。
-`records-dir` は records API を有効にする指定としてだけ使い、`*.record.json` は読み書きしない。
+`records-dir` は records API を有効にする指定で、`*.record.json` は取り込むときに読むだけで
+書かない。
 一覧で返す content のサイズと有無は、これまでどおり要求のたびに `stat` で調べる。
 
 SQLite の呼び出しは専用の thread で行う。書き込みは 1 本の接続を持つ thread にまとめ、読み取りは
@@ -106,6 +108,63 @@ DB はローカルの filesystem に置く。WAL はネットワーク filesyste
 （[WAL](https://www.sqlite.org/wal.html)）、rollback journal でも NFS などのファイルロックが正しく
 働かないと DB が壊れる（[SQLite Over a Network](https://www.sqlite.org/useovernet.html)）。
 Kubernetes の PVC は、裏側がネットワーク共有（NFS など）のものを使わない。
+
+## JSON の取り込みと起動時の照合
+
+[#30](https://github.com/fetburner/mirakc/issues/30)。起動のたびに、まだ取り込んでいない
+`schedules.v1.json` と `*.record.json` を DB に取り込む。
+
+- 1 回の起動で見つかったファイルは 1 つのトランザクションで取り込む。途中で終了した場合は、次の
+  起動で最初からやり直す。
+- 取り込んだファイル名は DB に残し、同じ名前のファイルは二度と取り込まない。DB から削除した
+  record は戻らない。
+- 読めないファイルは取り込まず、パスと件数を警告に出す。直せば次の起動で取り込む。
+- record ID と content のパスは変えない。JSON のファイルは変更も削除もしない。
+
+取り込みの後、recorder の居ない `recording` の予約と record を失敗にする
+（[#8](https://github.com/fetburner/mirakc/issues/8)）。records API が有効な場合は、content の
+ない record と、record のない `basedir` 内のファイルを警告に出す。何も削除しない。
+
+JSON を読み書きする構成との違いは次のとおり。
+
+- 壊れた record を ID で取得すると、JSON の構成は 500、B は 404 を返す。一覧はどちらも含まない。
+- 再起動後の予約の一覧は、JSON の構成はファイルの順、B は番組 ID の順になる。内容は同じである。
+- 起動のたびに `basedir` を走査する（別の thread で行い、完了を待たない）。
+- B の性能は、取り込みが済んだ状態から測る。
+
+## 本採用する場合の移行と downgrade
+
+PoC では実装しない。本採用する場合の方針と、残る課題を記す。
+
+### 移行
+
+- 取り込みは PoC と同じく、起動時に自動で 1 回だけ行う。
+- DB を開けない場合と取り込みに失敗した場合は、起動を中止する。PoC はエラーを出して起動を
+  続けるので、利用者には予約と record が消えたように見える。
+- 取り込んだ JSON は、利用者が確認して削除するまで残す。残っている JSON は古くなるので、
+  そのことを起動時のログと文書で知らせる。
+- 壊れた JSON がある場合は、パスを一覧にして知らせる。起動は続ける。
+
+### downgrade
+
+取り込みの後の変更は DB にしかないので、バイナリを戻すだけでは失われる。JSON の構成に戻すと、
+取り込みの時点の内容になる。DB で削除した record は content がない状態で再び現れ、DB で増えた
+record の content はどの record にも属さないファイルになる。
+
+戻すには、mirakc を止めた状態で DB を JSON に書き戻すサブコマンドが必要になる。
+
+1. 予約と履歴を `schedules.v1.json` に、record を `<ID>.record.json` に書き出す。DB の `data`
+   列は JSON の構成と同じ形式なので、変換は要らない。
+2. DB にない record の JSON は削除する。
+3. すべて書き終えてから、DB のファイル（`mirakc.sqlite3*`）を別の名前にする。残すと、もう一度
+   本採用のバイナリに上げたときに、古い DB が使われ、JSON の構成で行った変更が取り込まれない。
+
+残る課題:
+
+- 書き戻しを途中で失敗したときに、元の JSON と混ざらないようにする方法（別のディレクトリに
+  書いてから入れ替えるなど）。
+- DB が壊れて開けない場合は書き戻せない。バックアップの方法を別に決める必要がある。
+- records API が無効な状態で取り込んだ環境では、`*.record.json` は取り込まれていない。
 
 ## 測定条件
 
