@@ -75,6 +75,7 @@ const EXIT_RETRY: i32 = 222;
 const PREP_SECS: i64 = 15;
 const MAX_DELAY_HOURS: i64 = 15;
 const MAX_HISTORY_RETAIN_HOURS: i64 = 72;
+const SAVE_RETRY_SECS: u64 = 10;
 
 pub struct RecordingManager<T, E, O> {
     config: Arc<Config>,
@@ -96,6 +97,8 @@ pub struct RecordingManager<T, E, O> {
     history: Vec<RecordingSchedule>,
     recorders: HashMap<ProgramId, Recorder>,
     timer_token: Option<CancellationToken>,
+    // Set while the schedules in memory have not been saved and a retry is waiting.
+    save_retry_token: Option<CancellationToken>,
 
     // Services which the EPG has listed since startup.  Only these can be removed from the EPG.
     // The EPG may not have a service yet, e.g. when it starts without its cache.
@@ -125,6 +128,7 @@ impl<T, E, O> RecordingManager<T, E, O> {
             history: Default::default(),
             recorders: Default::default(),
             timer_token: None,
+            save_retry_token: None,
             listed_services: Default::default(),
             recording_started: Default::default(),
             recording_stopped: Default::default(),
@@ -180,10 +184,10 @@ impl<T, E, O> RecordingManager<T, E, O> {
         }
     }
 
-    fn save_schedules(&self) {
+    fn save_schedules(&mut self) -> Result<(), Error> {
         let path = match make_schedules_path(&self.config) {
             Some(path) => path,
-            None => return,
+            None => return Ok(()),
         };
 
         let schedules = self
@@ -191,11 +195,33 @@ impl<T, E, O> RecordingManager<T, E, O> {
             .values()
             .chain(self.history.iter())
             .collect_vec();
-        if file_util::save_json(&schedules, &path) {
-            tracing::info!(schedules.len = schedules.len(), "Saved schedules");
-        } else {
+        if !file_util::save_json(&schedules, &path) {
             tracing::error!("Failed to save schedules");
+            return Err(Error::SaveFailed("schedules"));
         }
+        tracing::info!(schedules.len = schedules.len(), "Saved schedules");
+
+        if let Some(token) = self.save_retry_token.take() {
+            token.cancel();
+        }
+        Ok(())
+    }
+
+    // Used for changes which mirakc makes by itself.  They cannot be rejected, so the saving is
+    // retried until it succeeds.  Requests from clients are rejected instead.
+    fn save_schedules_or_retry<C>(&mut self, ctx: &C)
+    where
+        C: Spawn + EmitterFactory<SaveSchedules>,
+    {
+        if self.save_schedules().is_ok() || self.save_retry_token.is_some() {
+            return;
+        }
+        let emitter = ctx.emitter();
+        let (_, token) = ctx.spawn_task(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(SAVE_RETRY_SECS)).await;
+            emitter.emit(SaveSchedules).await;
+        });
+        self.save_retry_token = Some(token);
     }
 
     fn rebuild_queue(&mut self) {
@@ -492,6 +518,10 @@ where
 
     async fn stopping(&mut self, _ctx: &mut Context<Self>) {
         tracing::debug!("Stopping...");
+        if self.save_retry_token.is_some() {
+            // The last chance.  The error has been logged.
+            let _ = self.save_schedules();
+        }
     }
 
     async fn stopped(&mut self, _ctx: &mut Context<Self>) {
@@ -633,10 +663,17 @@ where
         );
         let program_id = msg.schedule.program.id;
         self.add_schedule(msg.schedule)?;
+        if let Err(err) = self.save_schedules() {
+            self.schedules.remove(&program_id);
+            return Err(err);
+        }
         // TODO: `schedule` should be updated before adding it.
-        self.update_schedule_with_onair_program(program_id.into())
-            .await;
-        self.save_schedules();
+        if self
+            .update_schedule_with_onair_program(program_id.into())
+            .await
+        {
+            self.save_schedules_or_retry(ctx);
+        }
         self.rebuild_queue();
         self.set_timer(ctx);
         self.query_schedule(program_id)
@@ -647,19 +684,23 @@ impl<T, E, O> RecordingManager<T, E, O>
 where
     O: Call<onair::QueryOnairProgram>,
 {
-    async fn update_schedule_with_onair_program(&mut self, service_id: ServiceId) {
+    // Returns `true` if any schedule may have been updated.
+    async fn update_schedule_with_onair_program(&mut self, service_id: ServiceId) -> bool {
+        let mut updated = false;
         let msg = onair::QueryOnairProgram { service_id };
         match self.onair_program_tracker.call(msg).await {
             Ok(Ok(onair_program)) => {
                 if let Some(program) = onair_program.current {
                     // The start time in EIT[p/f] may be undefined.
                     if program.start_at.is_some() {
+                        updated |= self.schedules.contains_key(&program.id);
                         self.update_schedule_by_onair_program(program).await;
                     }
                 }
                 if let Some(program) = onair_program.next {
                     // The start time in EIT[p/f] may be undefined.
                     if program.start_at.is_some() {
+                        updated |= self.schedules.contains_key(&program.id);
                         self.update_schedule_by_onair_program(program).await;
                     }
                 }
@@ -675,6 +716,7 @@ where
                 );
             }
         }
+        updated
     }
 }
 
@@ -733,10 +775,14 @@ where
         let program_id = msg.program_id;
         match self.schedules.remove(&program_id) {
             Some(schedule) => {
+                if let Err(err) = self.save_schedules() {
+                    self.schedules.insert(program_id, schedule);
+                    return Err(err);
+                }
+                // Stop it only after the removal is saved, because it cannot be undone.
                 if schedule.is_recording() {
                     let _ = self.stop_recorder(program_id);
                 }
-                self.save_schedules();
                 self.rebuild_queue();
                 self.set_timer(ctx);
                 Ok(schedule)
@@ -788,7 +834,7 @@ impl<T, E, O> RecordingManager<T, E, O> {
 // remove recording schedules
 
 #[derive(Message)]
-#[reply()]
+#[reply(Result<(), Error>)]
 pub struct RemoveRecordingSchedules {
     pub target: RemovalTarget,
 }
@@ -820,32 +866,41 @@ where
         ctx: &mut Context<Self>,
     ) -> <RemoveRecordingSchedules as Message>::Reply {
         tracing::debug!(msg.name = "RemoveRecordingSchedules", ?msg.target);
-        self.remove_schedules(msg.target, Jst::now());
-        self.save_schedules();
+        let removed = self.remove_schedules(msg.target, Jst::now());
+        if let Err(err) = self.save_schedules() {
+            let removed = removed.into_iter().map(|s| (s.program.id, s));
+            self.schedules.extend(removed);
+            return Err(err);
+        }
+        // Stop them only after the removal is saved, because it cannot be undone.
+        for schedule in removed.iter().filter(|s| s.is_recording()) {
+            let _ = self.stop_recorder(schedule.program.id);
+        }
         self.rebuild_queue();
         self.set_timer(ctx);
+        Ok(())
     }
 }
 
 impl<T, E, O> RecordingManager<T, E, O> {
-    fn remove_schedules(&mut self, target: RemovalTarget, now: DateTime<Jst>) {
+    // Returns the removed schedules.  Recorders of them are not stopped.
+    fn remove_schedules(
+        &mut self,
+        target: RemovalTarget,
+        now: DateTime<Jst>,
+    ) -> Vec<RecordingSchedule> {
         match target {
             RemovalTarget::All => self.clear_schedules(),
             RemovalTarget::Tag(tag) => self.remove_schedules_by_tag(&tag, now),
         }
     }
 
-    fn clear_schedules(&mut self) {
+    fn clear_schedules(&mut self) -> Vec<RecordingSchedule> {
         tracing::info!("Remove all schedules");
-        let schedules = std::mem::take(&mut self.schedules);
-        for schedule in schedules.into_values() {
-            if schedule.is_recording() {
-                let _ = self.stop_recorder(schedule.program.id);
-            }
-        }
+        std::mem::take(&mut self.schedules).into_values().collect()
     }
 
-    fn remove_schedules_by_tag(&mut self, tag: &str, now: DateTime<Jst>) {
+    fn remove_schedules_by_tag(&mut self, tag: &str, now: DateTime<Jst>) -> Vec<RecordingSchedule> {
         use RecordingScheduleState::*;
 
         // No notification message will be emitted.
@@ -853,9 +908,9 @@ impl<T, E, O> RecordingManager<T, E, O> {
 
         let prep_time = Duration::try_seconds(PREP_SECS).unwrap();
         tracing::info!(tag, "Remove tagged schedules");
-        self.schedules.retain(|_, schedule| {
+        let removable = |schedule: &RecordingSchedule| {
             if !schedule.tags.contains(tag) {
-                return true;
+                return false;
             }
             // Schedules in "Tracking", "Waiting" and "Recording" are retained.
             match schedule.state {
@@ -863,18 +918,28 @@ impl<T, E, O> RecordingManager<T, E, O> {
                     let start_time = schedule.program.start_at.unwrap();
                     // Always retain schedules which will start soon
                     // (or have already started).
-                    start_time - now <= prep_time
+                    start_time - now > prep_time
                 }
                 Tracking | Waiting | Recording => {
                     // Always retained.
-                    true
+                    false
                 }
                 Rescheduling | Finished | Failed => {
                     // Always removed.
-                    false
+                    true
                 }
             }
-        });
+        };
+        let program_ids = self
+            .schedules
+            .iter()
+            .filter(|(_, schedule)| removable(schedule))
+            .map(|(&program_id, _)| program_id)
+            .collect_vec();
+        program_ids
+            .into_iter()
+            .filter_map(|program_id| self.schedules.remove(&program_id))
+            .collect()
     }
 }
 
@@ -918,7 +983,7 @@ impl<T, E, O> RecordingManager<T, E, O> {
 // delete recording history
 
 #[derive(Message)]
-#[reply()]
+#[reply(Result<(), Error>)]
 pub struct DeleteRecordingHistory;
 
 #[async_trait]
@@ -942,14 +1007,12 @@ where
         _ctx: &mut Context<Self>,
     ) -> <DeleteRecordingHistory as Message>::Reply {
         tracing::debug!(msg.name = "DeleteRecordingHistory");
-        self.delete_history();
-        self.save_schedules();
-    }
-}
-
-impl<T, E, O> RecordingManager<T, E, O> {
-    fn delete_history(&mut self) {
-        self.history.clear();
+        let history = std::mem::take(&mut self.history);
+        if let Err(err) = self.save_schedules() {
+            self.history = history;
+            return Err(err);
+        }
+        Ok(())
     }
 }
 
@@ -1061,9 +1124,14 @@ where
         );
         let program_id = msg.schedule.program.id;
         self.add_schedule(msg.schedule)?;
+        // Don't start recording unless the schedule is saved.
+        if let Err(err) = self.save_schedules() {
+            self.schedules.remove(&program_id);
+            return Err(err);
+        }
         self.start_recording(program_id, ctx.address().clone(), ctx)
             .await;
-        self.save_schedules();
+        self.save_schedules_or_retry(ctx);
         Ok(())
     }
 }
@@ -1115,6 +1183,33 @@ where
     }
 }
 
+// save schedules
+
+#[derive(Message)]
+struct SaveSchedules;
+
+#[async_trait]
+impl<T, E, O> Handler<SaveSchedules> for RecordingManager<T, E, O>
+where
+    T: Clone + Send + Sync + 'static,
+    T: Call<tuner::RegisterEmitter>,
+    T: Call<StartStreaming>,
+    T: TriggerFactory<StopStreaming>,
+    E: Send + Sync + 'static,
+    E: Call<QueryClock>,
+    E: Call<QueryPrograms>,
+    E: Call<QueryService>,
+    E: Call<epg::RegisterEmitter>,
+    O: Clone + Send + Sync + 'static,
+    O: Call<onair::RegisterEmitter>,
+{
+    async fn handle(&mut self, _msg: SaveSchedules, ctx: &mut Context<Self>) {
+        tracing::debug!(msg.name = "SaveSchedules");
+        self.save_retry_token = None;
+        self.save_schedules_or_retry(ctx);
+    }
+}
+
 // process recording
 
 #[derive(Message)]
@@ -1162,7 +1257,7 @@ where
 
         self.set_timer(ctx);
         if changed {
-            self.save_schedules();
+            self.save_schedules_or_retry(ctx);
         }
     }
 }
@@ -2037,11 +2132,11 @@ where
     O: Clone + Send + Sync + 'static,
     O: Call<onair::RegisterEmitter>,
 {
-    async fn handle(&mut self, msg: RecordingStopped, _ctx: &mut Context<Self>) {
+    async fn handle(&mut self, msg: RecordingStopped, ctx: &mut Context<Self>) {
         tracing::debug!(msg.name = "RecordingStopped", %msg.program_id);
         let changed = self.handle_recording_stopped(msg.program_id).await;
         if changed {
-            self.save_schedules();
+            self.save_schedules_or_retry(ctx);
         }
     }
 }
@@ -2348,7 +2443,7 @@ where
         tracing::debug!(msg.name = "TunerAvailable");
         let changed = self.handle_tuner_available(&msg.channel_types);
         if changed {
-            self.save_schedules();
+            self.save_schedules_or_retry(ctx);
             self.rebuild_queue();
             self.set_timer(ctx);
         }
@@ -2397,7 +2492,7 @@ where
         tracing::debug!(msg.name = "ServicesUpdated");
         let changed = self.update_schedules_by_epg_services(&msg.services).await;
         if changed {
-            self.save_schedules();
+            self.save_schedules_or_retry(ctx);
             self.rebuild_queue();
             self.set_timer(ctx);
         }
@@ -2472,7 +2567,7 @@ where
             .update_schedules_by_epg_programs(now, msg.service_id)
             .await;
         if changed {
-            self.save_schedules();
+            self.save_schedules_or_retry(ctx);
             self.rebuild_queue();
             self.set_timer(ctx);
         }
@@ -2582,7 +2677,7 @@ where
         }
 
         if changed {
-            self.save_schedules();
+            self.save_schedules_or_retry(ctx);
             self.rebuild_queue();
             self.set_timer(ctx);
         }

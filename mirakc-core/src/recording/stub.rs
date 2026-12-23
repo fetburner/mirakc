@@ -24,7 +24,7 @@ impl Call<DeleteRecordingHistory> for RecordingManagerStub {
         &self,
         _msg: DeleteRecordingHistory,
     ) -> actlet::Result<<DeleteRecordingHistory as Message>::Reply> {
-        Ok(())
+        Ok(Ok(()))
     }
 }
 
@@ -156,10 +156,10 @@ impl Call<RemoveRecordingSchedules> for RecordingManagerStub {
         msg: RemoveRecordingSchedules,
     ) -> actlet::Result<<RemoveRecordingSchedules as Message>::Reply> {
         match msg.target {
-            RemovalTarget::All => Ok(()),
+            RemovalTarget::All => Ok(Ok(())),
             RemovalTarget::Tag(tag) => {
                 assert_eq!(tag, "tag");
-                Ok(())
+                Ok(Ok(()))
             }
         }
     }
