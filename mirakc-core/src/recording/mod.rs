@@ -2035,17 +2035,34 @@ impl<T, E, O> RecordingManager<T, E, O> {
 
         if purge {
             let content_path = make_content_path(&self.config, &record).unwrap();
-            if content_path.exists() {
-                match tokio::fs::remove_file(&content_path).await {
+            // The record is kept unless the content is removed.  Otherwise, the content could
+            // never be removed with the API, and the same request can be retried.
+            match content_path.try_exists() {
+                Ok(true) => match tokio::fs::remove_file(&content_path).await {
                     Ok(_) => {
                         content_removed = true;
                         self.emit_content_removed(id.clone()).await;
                     }
-                    Err(err) => tracing::error!(?err, ?content_path, "Failed to remove"),
+                    Err(err) => {
+                        tracing::error!(?err, ?content_path, "Failed to remove");
+                        return Ok((false, false));
+                    }
+                },
+                Ok(false) => {
+                    tracing::warn!(?record_path, ?content_path, "No content file");
+                    content_removed = true;
                 }
-            } else {
-                tracing::warn!(?record_path, ?content_path, "No content file");
-                content_removed = true;
+                Err(err) => {
+                    tracing::error!(?err, ?content_path, "Failed to check");
+                    return Ok((false, false));
+                }
+            }
+            // The removal of the record must not be more durable than that of the content.
+            if content_path.parent().is_some_and(|dir| dir.is_dir()) {
+                if let Err(err) = file_util::sync_parent_dir(&content_path) {
+                    tracing::error!(?err, ?content_path, "Failed to sync");
+                    return Ok((false, content_removed));
+                }
             }
 
             let log_path = make_log_path_from_content_path(&content_path);
