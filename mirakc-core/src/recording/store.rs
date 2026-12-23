@@ -1,8 +1,11 @@
-//! Keeps recording schedules and their history in the database.
+//! Keeps recording schedules, their history and records in the database.
 //!
 //! The collections in memory, [`Schedules`] and [`History`], are what mirakc works on.  They
-//! remember what has been changed, and [`ScheduleStore::save`] writes only those rows.  Changes
-//! stay pending until they are committed, so a failed saving can be retried.
+//! remember what has been changed, and [`Store::save`] writes only those rows together with the
+//! changed records in one transaction.  Changes stay pending until they are committed, so a failed
+//! saving can be retried.
+//!
+//! Records are not kept in memory.  They are read from the database when they are needed.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -11,11 +14,15 @@ use std::path::PathBuf;
 
 use chrono::DateTime;
 use chrono_jst::Jst;
+use rusqlite::OptionalExtension;
 use rusqlite::Transaction;
 use rusqlite::params;
 
+use super::Record;
+use super::RecordId;
 use super::RecordingSchedule;
 use super::RecordingScheduleState;
+use super::RecordingStatus;
 use crate::config::Config;
 use crate::models::ProgramId;
 use crate::sqlite::Database;
@@ -108,6 +115,13 @@ impl History {
         self.entries.push(schedule);
     }
 
+    /// Cancels the last [`History::push`], which has not been saved.
+    pub fn discard_last(&mut self) {
+        let change = self.changes.pop();
+        debug_assert!(matches!(change, Some(HistoryChange::Add(_))));
+        self.entries.pop();
+    }
+
     /// Returns `true` if any entry has been removed.
     pub fn expire(&mut self, until: DateTime<Jst>) -> bool {
         let len = self.entries.len();
@@ -153,13 +167,13 @@ enum State {
     Unavailable,
 }
 
-/// The database of schedules.  Nothing is stored unless `recording.basedir` is set.
+/// The database.  Nothing is stored unless `recording.basedir` is set.
 #[derive(Default)]
-pub(super) struct ScheduleStore {
+pub(super) struct Store {
     state: State,
 }
 
-impl ScheduleStore {
+impl Store {
     /// Fills `schedules` and `history` with the saved ones.
     pub async fn load(
         &mut self,
@@ -195,14 +209,16 @@ impl ScheduleStore {
         Ok(())
     }
 
-    /// Writes the pending changes in one transaction.  Returns the number of rows written.
+    /// Writes the pending changes and `records` in one transaction.  Returns the number of rows
+    /// written.
     pub async fn save(
         &mut self,
         config: &Config,
         schedules: &mut Schedules,
         history: &mut History,
+        records: &[&Record],
     ) -> Result<usize, StoreError> {
-        if schedules.changed.is_empty() && history.changes.is_empty() {
+        if schedules.changed.is_empty() && history.changes.is_empty() && records.is_empty() {
             return Ok(0);
         }
 
@@ -235,8 +251,16 @@ impl ScheduleStore {
             })
             .collect::<Result<Vec<_>, serde_json::Error>>()?;
 
+        let records = records
+            .iter()
+            .map(|record| RecordRow::new(record))
+            .collect::<Result<Vec<_>, serde_json::Error>>()?;
+
         let rows = db
-            .write(move |tx| write(tx, &upserted, &deleted, &history_changes))
+            .write(move |tx| {
+                let rows = write(tx, &upserted, &deleted, &history_changes)?;
+                Ok(rows + write_records(tx, &records)?)
+            })
             .await?;
 
         schedules.changed.clear();
@@ -244,10 +268,109 @@ impl ScheduleStore {
         Ok(rows)
     }
 
+    /// The IDs and the JSON data of all the records, in the order of the IDs.
+    pub async fn records(&mut self, config: &Config) -> Result<Vec<(String, String)>, StoreError> {
+        let db = self.records_database(config)?;
+        let rows = db
+            .read(|tx| {
+                tx.prepare("SELECT id, data FROM records ORDER BY id")?
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect()
+            })
+            .await?;
+        Ok(rows)
+    }
+
+    /// The JSON data of a record.
+    pub async fn record(
+        &mut self,
+        config: &Config,
+        id: &RecordId,
+    ) -> Result<Option<String>, StoreError> {
+        let db = self.records_database(config)?;
+        let id = id.value().to_string();
+        let data = db
+            .read(move |tx| {
+                tx.query_row("SELECT data FROM records WHERE id = ?1", [id], |row| {
+                    row.get(0)
+                })
+                .optional()
+            })
+            .await?;
+        Ok(data)
+    }
+
+    /// The JSON data of the record of a program which started last.
+    pub async fn latest_record(
+        &mut self,
+        config: &Config,
+        program_id: ProgramId,
+    ) -> Result<Option<String>, StoreError> {
+        let db = self.records_database(config)?;
+        let program_id = to_key(program_id);
+        let data = db
+            .read(move |tx| {
+                tx.query_row(
+                    "SELECT data FROM records WHERE program_id = ?1 \
+                     ORDER BY start_time DESC LIMIT 1",
+                    [program_id],
+                    |row| row.get(0),
+                )
+                .optional()
+            })
+            .await?;
+        Ok(data)
+    }
+
+    /// The JSON data of the records in the `recording` status.
+    pub async fn recording_records(&mut self, config: &Config) -> Result<Vec<String>, StoreError> {
+        let db = self.records_database(config)?;
+        let data = db
+            .read(|tx| select(tx, "SELECT data FROM records WHERE status = 'recording'"))
+            .await?;
+        Ok(data)
+    }
+
+    /// Writes `record` only if it has not been removed.  Returns `true` if it's written.
+    pub async fn update_record(
+        &mut self,
+        config: &Config,
+        record: &Record,
+    ) -> Result<bool, StoreError> {
+        let db = self.records_database(config)?;
+        let row = RecordRow::new(record)?;
+        let rows = db
+            .write(move |tx| {
+                tx.execute(
+                    "UPDATE records SET status = ?2, data = ?3 WHERE id = ?1",
+                    params![row.id, row.status, row.data],
+                )
+            })
+            .await?;
+        Ok(rows > 0)
+    }
+
+    pub async fn delete_record(
+        &mut self,
+        config: &Config,
+        id: &RecordId,
+    ) -> Result<(), StoreError> {
+        let db = self.records_database(config)?;
+        let id = id.value().to_string();
+        db.write(move |tx| tx.execute("DELETE FROM records WHERE id = ?1", [id]))
+            .await?;
+        Ok(())
+    }
+
     pub async fn close(&mut self) {
         if let State::Open(ref db) = self.state {
             db.close().await;
         }
+    }
+
+    // The records API is disabled without `recording.basedir`, so the database exists.
+    fn records_database(&mut self, config: &Config) -> Result<Database, StoreError> {
+        self.database(config)?.ok_or(StoreError::Unavailable)
     }
 
     fn database(&mut self, config: &Config) -> Result<Option<Database>, StoreError> {
@@ -308,6 +431,55 @@ impl Row {
             data: serde_json::to_string(schedule)?,
         })
     }
+}
+
+/// The values of a row in `records`.
+struct RecordRow {
+    id: String,
+    program_id: i64,
+    status: &'static str,
+    start_time: i64,
+    data: String,
+}
+
+impl RecordRow {
+    fn new(record: &Record) -> serde_json::Result<Self> {
+        Ok(RecordRow {
+            id: record.id.value().to_string(),
+            program_id: to_key(record.program.id),
+            status: match record.recording_status {
+                RecordingStatus::Recording => "recording",
+                RecordingStatus::Finished => "finished",
+                RecordingStatus::Canceled => "canceled",
+                RecordingStatus::Failed { .. } => "failed",
+            },
+            start_time: record.recording_start_time.timestamp_millis(),
+            data: serde_json::to_string(record)?,
+        })
+    }
+}
+
+fn write_records(tx: &Transaction<'_>, records: &[RecordRow]) -> rusqlite::Result<usize> {
+    // A row which has not changed is not written.
+    let mut upsert = tx.prepare(
+        "INSERT INTO records (id, program_id, status, start_time, data) \
+         VALUES (?1, ?2, ?3, ?4, ?5) \
+         ON CONFLICT (id) DO UPDATE SET \
+         program_id = excluded.program_id, status = excluded.status, \
+         start_time = excluded.start_time, data = excluded.data \
+         WHERE data IS NOT excluded.data",
+    )?;
+    let mut rows = 0;
+    for row in records {
+        rows += upsert.execute(params![
+            row.id,
+            row.program_id,
+            row.status,
+            row.start_time,
+            row.data,
+        ])?;
+    }
+    Ok(rows)
 }
 
 enum HistoryOp {

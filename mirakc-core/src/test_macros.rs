@@ -210,6 +210,8 @@ macro_rules! recorder {
             started_at: $started_at,
             pipeline: $pipeline,
             stop_trigger: None,
+            failure: None,
+            aborted: false,
             content_type: "video/MP2T".to_owned(),
         }
     };
