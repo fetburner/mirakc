@@ -1,0 +1,388 @@
+//! Keeps recording schedules and their history in the database.
+//!
+//! The collections in memory, [`Schedules`] and [`History`], are what mirakc works on.  They
+//! remember what has been changed, and [`ScheduleStore::save`] writes only those rows.  Changes
+//! stay pending until they are committed, so a failed saving can be retried.
+
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::ops::Deref;
+use std::path::PathBuf;
+
+use chrono::DateTime;
+use chrono_jst::Jst;
+use rusqlite::Transaction;
+use rusqlite::params;
+
+use super::RecordingSchedule;
+use super::RecordingScheduleState;
+use crate::config::Config;
+use crate::models::ProgramId;
+use crate::sqlite::Database;
+
+pub fn make_database_path(config: &Config) -> Option<PathBuf> {
+    config
+        .recording
+        .basedir
+        .as_ref()
+        .map(|basedir| basedir.join("mirakc.sqlite3"))
+}
+
+/// Schedules which have not been done.
+///
+/// It can be read as a `HashMap`.  All the changes have to be made through its own methods, which
+/// remember the program IDs to be saved.
+#[derive(Default)]
+pub(super) struct Schedules {
+    map: HashMap<ProgramId, RecordingSchedule>,
+    changed: HashSet<ProgramId>,
+}
+
+impl Deref for Schedules {
+    type Target = HashMap<ProgramId, RecordingSchedule>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+impl Schedules {
+    pub fn insert(&mut self, program_id: ProgramId, schedule: RecordingSchedule) {
+        self.changed.insert(program_id);
+        self.map.insert(program_id, schedule);
+    }
+
+    pub fn remove(&mut self, program_id: &ProgramId) -> Option<RecordingSchedule> {
+        let schedule = self.map.remove(program_id);
+        if schedule.is_some() {
+            self.changed.insert(*program_id);
+        }
+        schedule
+    }
+
+    pub fn get_mut(&mut self, program_id: &ProgramId) -> Option<&mut RecordingSchedule> {
+        let schedule = self.map.get_mut(program_id);
+        if schedule.is_some() {
+            self.changed.insert(*program_id);
+        }
+        schedule
+    }
+
+    pub fn take_all(&mut self) -> Vec<RecordingSchedule> {
+        self.changed.extend(self.map.keys().copied());
+        std::mem::take(&mut self.map).into_values().collect()
+    }
+
+    /// Adds a schedule which is already in the database.
+    fn insert_saved(&mut self, schedule: RecordingSchedule) {
+        self.map.insert(schedule.program.id, schedule);
+    }
+}
+
+/// Done schedules, oldest first.
+#[derive(Default)]
+pub(super) struct History {
+    entries: Vec<RecordingSchedule>,
+    changes: Vec<HistoryChange>,
+}
+
+enum HistoryChange {
+    Add(Box<RecordingSchedule>),
+    /// Removes the entries of programs which started at this time or before.
+    Expire(DateTime<Jst>),
+    Clear,
+}
+
+impl Deref for History {
+    type Target = [RecordingSchedule];
+
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+impl History {
+    pub fn push(&mut self, schedule: RecordingSchedule) {
+        self.changes
+            .push(HistoryChange::Add(Box::new(schedule.clone())));
+        self.entries.push(schedule);
+    }
+
+    /// Returns `true` if any entry has been removed.
+    pub fn expire(&mut self, until: DateTime<Jst>) -> bool {
+        let len = self.entries.len();
+        self.entries
+            .retain(|schedule| schedule.program.start_at.unwrap() > until);
+        let expired = self.entries.len() != len;
+        if expired {
+            self.changes.push(HistoryChange::Expire(until));
+        }
+        expired
+    }
+
+    /// Removes all the entries.  Use [`History::restore`] if the removal cannot be saved.
+    pub fn take(&mut self) -> Vec<RecordingSchedule> {
+        self.changes.push(HistoryChange::Clear);
+        std::mem::take(&mut self.entries)
+    }
+
+    /// Cancels [`History::take`], which must be the last change.
+    pub fn restore(&mut self, entries: Vec<RecordingSchedule>) {
+        let change = self.changes.pop();
+        debug_assert!(matches!(change, Some(HistoryChange::Clear)));
+        self.entries = entries;
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum StoreError {
+    #[error(transparent)]
+    Database(#[from] crate::sqlite::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error("The database could not be opened or read at startup")]
+    Unavailable,
+}
+
+#[derive(Default)]
+enum State {
+    #[default]
+    NotOpened,
+    Open(Database),
+    /// Nothing is written to a database which could not be read.
+    Unavailable,
+}
+
+/// The database of schedules.  Nothing is stored unless `recording.basedir` is set.
+#[derive(Default)]
+pub(super) struct ScheduleStore {
+    state: State,
+}
+
+impl ScheduleStore {
+    /// Fills `schedules` and `history` with the saved ones.
+    pub async fn load(
+        &mut self,
+        config: &Config,
+        schedules: &mut Schedules,
+        history: &mut History,
+    ) -> Result<(), StoreError> {
+        let db = match self.database(config)? {
+            Some(db) => db,
+            None => return Ok(()),
+        };
+
+        let result = db
+            .read(|tx| {
+                Ok((
+                    select(tx, "SELECT data FROM schedules")?,
+                    select(tx, "SELECT data FROM history ORDER BY id")?,
+                ))
+            })
+            .await;
+        let (saved_schedules, saved_history) = match result {
+            Ok(saved) => saved,
+            Err(err) => {
+                self.state = State::Unavailable;
+                return Err(err.into());
+            }
+        };
+
+        for schedule in parse(saved_schedules) {
+            schedules.insert_saved(schedule);
+        }
+        history.entries.extend(parse(saved_history));
+        Ok(())
+    }
+
+    /// Writes the pending changes in one transaction.  Returns the number of rows written.
+    pub async fn save(
+        &mut self,
+        config: &Config,
+        schedules: &mut Schedules,
+        history: &mut History,
+    ) -> Result<usize, StoreError> {
+        if schedules.changed.is_empty() && history.changes.is_empty() {
+            return Ok(0);
+        }
+
+        let db = match self.database(config)? {
+            Some(db) => db,
+            None => {
+                schedules.changed.clear();
+                history.changes.clear();
+                return Ok(0);
+            }
+        };
+
+        let mut upserted = vec![];
+        let mut deleted = vec![];
+        for &program_id in schedules.changed.iter() {
+            match schedules.map.get(&program_id) {
+                Some(schedule) => upserted.push(Row::new(schedule)?),
+                None => deleted.push(to_key(program_id)),
+            }
+        }
+        let history_changes = history
+            .changes
+            .iter()
+            .map(|change| {
+                Ok(match change {
+                    HistoryChange::Add(schedule) => HistoryOp::Add(Row::new(schedule)?),
+                    HistoryChange::Expire(until) => HistoryOp::Expire(until.timestamp_millis()),
+                    HistoryChange::Clear => HistoryOp::Clear,
+                })
+            })
+            .collect::<Result<Vec<_>, serde_json::Error>>()?;
+
+        let rows = db
+            .write(move |tx| write(tx, &upserted, &deleted, &history_changes))
+            .await?;
+
+        schedules.changed.clear();
+        history.changes.clear();
+        Ok(rows)
+    }
+
+    pub async fn close(&mut self) {
+        if let State::Open(ref db) = self.state {
+            db.close().await;
+        }
+    }
+
+    fn database(&mut self, config: &Config) -> Result<Option<Database>, StoreError> {
+        let path = match make_database_path(config) {
+            Some(path) => path,
+            None => return Ok(None),
+        };
+        match self.state {
+            State::Open(ref db) => Ok(Some(db.clone())),
+            State::Unavailable => Err(StoreError::Unavailable),
+            State::NotOpened => {
+                // This blocks, but it's done only once, normally while starting up.
+                let result = path
+                    .parent()
+                    .map_or(Ok(()), std::fs::create_dir_all)
+                    .map_err(crate::sqlite::Error::from)
+                    .and_then(|_| Database::open(&path, &config.sqlite));
+                match result {
+                    Ok(db) => {
+                        self.state = State::Open(db.clone());
+                        Ok(Some(db))
+                    }
+                    Err(err) => {
+                        self.state = State::Unavailable;
+                        Err(err.into())
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The values of a row in `schedules` or `history`.
+struct Row {
+    program_id: i64,
+    state: &'static str,
+    start_at: Option<i64>,
+    priority: i32,
+    data: String,
+}
+
+impl Row {
+    fn new(schedule: &RecordingSchedule) -> serde_json::Result<Self> {
+        use RecordingScheduleState::*;
+        Ok(Row {
+            program_id: to_key(schedule.program.id),
+            state: match schedule.state {
+                Scheduled => "scheduled",
+                Tracking => "tracking",
+                Waiting => "waiting",
+                Rescheduling => "rescheduling",
+                Recording => "recording",
+                Finished => "finished",
+                Failed => "failed",
+            },
+            start_at: schedule.program.start_at.map(|t| t.timestamp_millis()),
+            priority: schedule.options.priority,
+            data: serde_json::to_string(schedule)?,
+        })
+    }
+}
+
+enum HistoryOp {
+    Add(Row),
+    Expire(i64),
+    Clear,
+}
+
+fn to_key(program_id: ProgramId) -> i64 {
+    // A program ID is far smaller than `i64::MAX`.
+    program_id.value() as i64
+}
+
+fn write(
+    tx: &Transaction<'_>,
+    upserted: &[Row],
+    deleted: &[i64],
+    history: &[HistoryOp],
+) -> rusqlite::Result<usize> {
+    let mut rows = 0;
+
+    // A row which has not changed is not written.
+    let mut upsert = tx.prepare(
+        "INSERT INTO schedules (program_id, state, start_at, priority, data) \
+         VALUES (?1, ?2, ?3, ?4, ?5) \
+         ON CONFLICT (program_id) DO UPDATE SET \
+         state = excluded.state, start_at = excluded.start_at, \
+         priority = excluded.priority, data = excluded.data \
+         WHERE data IS NOT excluded.data",
+    )?;
+    for row in upserted {
+        rows += upsert.execute(params![
+            row.program_id,
+            row.state,
+            row.start_at,
+            row.priority,
+            row.data,
+        ])?;
+    }
+
+    let mut delete = tx.prepare("DELETE FROM schedules WHERE program_id = ?1")?;
+    for program_id in deleted {
+        rows += delete.execute([program_id])?;
+    }
+
+    for op in history {
+        rows += match op {
+            HistoryOp::Add(row) => tx
+                .prepare(
+                    "INSERT INTO history (program_id, state, start_at, data) \
+                     VALUES (?1, ?2, ?3, ?4)",
+                )?
+                .execute(params![row.program_id, row.state, row.start_at, row.data])?,
+            HistoryOp::Expire(until) => tx
+                .prepare("DELETE FROM history WHERE start_at <= ?1")?
+                .execute([until])?,
+            HistoryOp::Clear => tx.execute("DELETE FROM history", [])?,
+        };
+    }
+
+    Ok(rows)
+}
+
+fn select(tx: &Transaction<'_>, sql: &str) -> rusqlite::Result<Vec<String>> {
+    tx.prepare(sql)?.query_map([], |row| row.get(0))?.collect()
+}
+
+// A broken row is skipped.  It stays in the database.
+fn parse(rows: Vec<String>) -> impl Iterator<Item = RecordingSchedule> {
+    rows.into_iter()
+        .filter_map(|data| match serde_json::from_str(&data) {
+            Ok(schedule) => Some(schedule),
+            Err(err) => {
+                tracing::warn!(%err, "Failed to load a schedule, ignore");
+                None
+            }
+        })
+}

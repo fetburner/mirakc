@@ -48,6 +48,6 @@ where
 {
     recording_manager
         .call(recording::DeleteRecordingHistory)
-        .await?;
+        .await??;
     Ok(())
 }

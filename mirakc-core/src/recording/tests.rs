@@ -66,8 +66,8 @@ fn deserialize_legacy_failed_reason_field() {
     ));
 }
 
-#[test]
-fn test_save_and_load() {
+#[test(tokio::test)]
+async fn test_save_and_load() {
     let now = Jst::now();
 
     let temp_dir = TempDir::new().unwrap();
@@ -104,15 +104,376 @@ fn test_save_and_load() {
 
     let num_schedules = manager.schedules.len();
 
-    manager.save_schedules();
-    assert!(make_schedules_path(&config).unwrap().is_file());
+    assert_matches!(manager.save_schedules().await, Ok(()));
+    assert!(make_database_path(&config).unwrap().is_file());
 
     let mut manager = recording_manager!(config.clone());
-    manager.load_schedules();
+    manager.load_schedules().await;
     assert_eq!(manager.schedules.len(), num_schedules);
     assert!(manager.schedules.contains_key(&(0, 1, 1).into()));
     assert!(manager.schedules.contains_key(&(0, 1, 2).into()));
     assert!(manager.schedules.contains_key(&(0, 1, 3).into()));
+}
+
+#[test(tokio::test)]
+async fn test_requests_fail_if_schedules_cannot_be_saved() {
+    let now = Jst::now();
+
+    let temp_dir = TempDir::new().unwrap();
+    let config = config_for_test(temp_dir.path());
+    let schedule = |eid: u16, state, tags: HashSet<String>| {
+        recording_schedule!(
+            state,
+            program!((0, 1, eid), now + Duration::try_hours(1).unwrap(), "1h"),
+            service!((0, 1), "sv", channel_gr!("ch", "ch")),
+            recording_options!(format!("{eid}.m2ts"), 0),
+            tags
+        )
+    };
+    let tagged = || hashset!["tag".to_string()];
+
+    let mut manager = recording_manager!(config.clone());
+    manager
+        .add_schedule(schedule(1, RecordingScheduleState::Tracking, tagged()))
+        .unwrap();
+    manager
+        .add_schedule(schedule(2, RecordingScheduleState::Scheduled, tagged()))
+        .unwrap();
+    manager
+        .history
+        .push(schedule(3, RecordingScheduleState::Finished, hashset![]));
+    manager.save_schedules().await.unwrap();
+    let saved = dump_database(&config);
+
+    let system = System::new();
+    {
+        let manager = system.spawn_actor(recording_manager!(config.clone())).await;
+        let new_schedule = || schedule(4, RecordingScheduleState::Scheduled, hashset![]);
+        let program_id = ProgramId::from((0, 1, 1));
+
+        break_database(&config);
+
+        let result = manager
+            .call(AddRecordingSchedule {
+                schedule: new_schedule(),
+            })
+            .await;
+        assert_matches!(result, Ok(Err(Error::SaveFailed(_))));
+
+        let result = manager
+            .call(StartRecording {
+                schedule: new_schedule(),
+            })
+            .await;
+        assert_matches!(result, Ok(Err(Error::SaveFailed(_))));
+        let recorders = manager.call(QueryRecordingRecorders).await.unwrap();
+        assert!(recorders.is_empty());
+
+        let result = manager.call(RemoveRecordingSchedule { program_id }).await;
+        assert_matches!(result, Ok(Err(Error::SaveFailed(_))));
+
+        for target in [RemovalTarget::Tag("tag".to_string()), RemovalTarget::All] {
+            let result = manager.call(RemoveRecordingSchedules { target }).await;
+            assert_matches!(result, Ok(Err(Error::SaveFailed(_))));
+        }
+
+        let result = manager.call(DeleteRecordingHistory).await;
+        assert_matches!(result, Ok(Err(Error::SaveFailed(_))));
+
+        // Nothing has changed.
+        let schedules = manager.call(QueryRecordingSchedules).await.unwrap();
+        assert_eq!(schedules.len(), 2);
+        let history = manager.call(QueryRecordingHistory).await.unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(dump_database(&config), saved);
+
+        repair_database(&config);
+
+        // The same requests succeed.
+        let result = manager
+            .call(AddRecordingSchedule {
+                schedule: new_schedule(),
+            })
+            .await;
+        assert_matches!(result, Ok(Ok(_)));
+        let result = manager.call(RemoveRecordingSchedule { program_id }).await;
+        assert_matches!(result, Ok(Ok(_)));
+        let result = manager.call(DeleteRecordingHistory).await;
+        assert_matches!(result, Ok(Ok(())));
+
+        let mut manager = recording_manager!(config.clone());
+        manager.load_schedules().await;
+        assert_eq!(manager.schedules.len(), 2);
+        assert!(manager.schedules.contains_key(&(0, 1, 2).into()));
+        assert!(manager.schedules.contains_key(&(0, 1, 4).into()));
+        assert!(manager.history.is_empty());
+    }
+}
+
+#[test(tokio::test(start_paused = true))]
+async fn test_retry_to_save_schedules() {
+    let now = Jst::now();
+
+    let temp_dir = TempDir::new().unwrap();
+    let config = config_for_test(temp_dir.path());
+
+    let mut manager = recording_manager!(config.clone());
+    manager
+        .add_schedule(recording_schedule!(
+            RecordingScheduleState::Waiting,
+            program!((0, 1, 1), now + Duration::try_hours(1).unwrap(), "1h"),
+            service!((0, 1), "sv", channel_gr!("ch", "ch")),
+            recording_options!("1.m2ts", 0)
+        ))
+        .unwrap();
+    manager.save_schedules().await.unwrap();
+    let system = System::new();
+    {
+        let manager = system.spawn_actor(recording_manager!(config.clone())).await;
+
+        break_database(&config);
+        manager
+            .emit(TunerAvailable {
+                index: 0,
+                channel_types: vec![ChannelType::GR],
+            })
+            .await;
+        let schedules = manager.call(QueryRecordingSchedules).await.unwrap();
+        assert_eq!(schedules[0].state, RecordingScheduleState::Scheduled);
+        assert_eq!(saved_state(&config).await, RecordingScheduleState::Waiting);
+
+        repair_database(&config);
+        tokio::time::sleep(std::time::Duration::from_secs(SAVE_RETRY_SECS + 1)).await;
+        // Wait for the retry to be handled.
+        manager.call(QueryRecordingSchedules).await.unwrap();
+        assert_eq!(
+            saved_state(&config).await,
+            RecordingScheduleState::Scheduled
+        );
+    }
+}
+
+async fn saved_state(config: &Arc<Config>) -> RecordingScheduleState {
+    let mut manager = recording_manager!(config.clone());
+    manager.load_schedules().await;
+    manager.schedules[&(0, 1, 1).into()].state
+}
+
+const WRITES: [(&str, &str); 6] = [
+    ("schedules", "INSERT"),
+    ("schedules", "UPDATE"),
+    ("schedules", "DELETE"),
+    ("history", "INSERT"),
+    ("history", "UPDATE"),
+    ("history", "DELETE"),
+];
+
+fn connect_database(config: &Config) -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open(make_database_path(config).unwrap()).unwrap();
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    conn
+}
+
+/// Runs `action` whenever a row of schedules or history is written, until
+/// `repair_database()` is called.
+fn add_triggers(config: &Config, action: &str) {
+    let conn = connect_database(config);
+    for (table, operation) in WRITES {
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER test_{table}_{operation} BEFORE {operation} ON {table} \
+             BEGIN {action}; END"
+        ))
+        .unwrap();
+    }
+}
+
+/// Makes saving of schedules fail until `repair_database()` is called.
+fn break_database(config: &Config) {
+    add_triggers(config, "SELECT RAISE(ABORT, 'broken')");
+}
+
+fn repair_database(config: &Config) {
+    let conn = connect_database(config);
+    for (table, operation) in WRITES {
+        conn.execute_batch(&format!("DROP TRIGGER test_{table}_{operation}"))
+            .unwrap();
+    }
+}
+
+fn dump_database(config: &Config) -> Vec<String> {
+    connect_database(config)
+        .prepare("SELECT data FROM schedules UNION ALL SELECT data FROM history ORDER BY data")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+#[test(tokio::test)]
+async fn test_schedules_and_history_are_restored_after_restart() {
+    let now = Jst::now();
+
+    let temp_dir = TempDir::new().unwrap();
+    let config = config_for_test(temp_dir.path());
+    let schedule = |eid: u16, state| {
+        recording_schedule!(
+            state,
+            program!((0, 1, eid), now + Duration::try_hours(1).unwrap(), "1h"),
+            service!((0, 1), "sv", channel_gr!("ch", "ch")),
+            recording_options!(format!("{eid}.m2ts"), 1),
+            hashset!["a".to_string(), "b".to_string()]
+        )
+    };
+
+    let mut manager = recording_manager!(config.clone());
+    for (eid, state) in [
+        (1, RecordingScheduleState::Scheduled),
+        (2, RecordingScheduleState::Tracking),
+        (3, RecordingScheduleState::Waiting),
+        (4, RecordingScheduleState::Rescheduling),
+        (5, RecordingScheduleState::Recording),
+    ] {
+        manager.add_schedule(schedule(eid, state)).unwrap();
+    }
+    // A program can appear more than once in the history.
+    let mut failed = schedule(6, RecordingScheduleState::Failed);
+    failed.failure_reason = Some(RecordingFailureReason::ScheduleExpired);
+    manager.history.push(failed);
+    manager
+        .history
+        .push(schedule(6, RecordingScheduleState::Finished));
+    manager.save_schedules().await.unwrap();
+
+    let json = |schedule: &RecordingSchedule| serde_json::to_value(schedule).unwrap();
+    let mut restored = recording_manager!(config.clone());
+    restored.load_schedules().await;
+    assert_eq!(restored.schedules.len(), 5);
+    for (program_id, schedule) in manager.schedules.iter() {
+        let restored = &restored.schedules[program_id];
+        assert_eq!(restored.state, schedule.state);
+        assert_eq!(restored.tags, schedule.tags);
+        assert_eq!(restored.options.priority, schedule.options.priority);
+    }
+    assert_eq!(
+        restored.history.iter().map(|s| s.state).collect_vec(),
+        [
+            RecordingScheduleState::Failed,
+            RecordingScheduleState::Finished,
+        ]
+    );
+    // Only the order of the tags may differ.
+    assert_eq!(
+        json(&restored.history[0])["failureReason"],
+        json(&manager.history[0])["failureReason"]
+    );
+
+    // Expired history entries are removed from the database too.
+    let max_retain = Duration::try_hours(MAX_HISTORY_RETAIN_HOURS).unwrap();
+    assert!(restored.maintain_history(now + max_retain + Duration::try_hours(2).unwrap()));
+    restored.save_schedules().await.unwrap();
+    let mut restored = recording_manager!(config.clone());
+    restored.load_schedules().await;
+    assert!(restored.history.is_empty());
+    assert_eq!(restored.schedules.len(), 5);
+}
+
+#[test(tokio::test)]
+async fn test_only_changed_rows_are_written() {
+    let now = Jst::now();
+
+    let temp_dir = TempDir::new().unwrap();
+    let config = config_for_test(temp_dir.path());
+    let schedule = |eid: u16| {
+        recording_schedule!(
+            RecordingScheduleState::Scheduled,
+            program!((0, 1, eid), now + Duration::try_hours(1).unwrap(), "1h"),
+            service!((0, 1), "sv", channel_gr!("ch", "ch")),
+            recording_options!(format!("{eid}.m2ts"), 0),
+            hashset!["a".to_string(), "b".to_string()]
+        )
+    };
+
+    let mut manager = recording_manager!(config.clone());
+    for eid in 1..=100 {
+        manager.add_schedule(schedule(eid)).unwrap();
+    }
+    manager.save_schedules().await.unwrap();
+
+    connect_database(&config)
+        .execute_batch("CREATE TABLE writes (id INTEGER PRIMARY KEY)")
+        .unwrap();
+    add_triggers(&config, "INSERT INTO writes (id) VALUES (NULL)");
+    let count_writes = || -> i64 {
+        let conn = connect_database(&config);
+        let count = conn
+            .query_row("SELECT count(*) FROM writes", [], |row| row.get(0))
+            .unwrap();
+        conn.execute("DELETE FROM writes", []).unwrap();
+        count
+    };
+
+    // Nothing has changed.
+    manager.save_schedules().await.unwrap();
+    assert_eq!(count_writes(), 0);
+
+    // Accessed for a change, but not changed.
+    let program_id = ProgramId::from((0, 1, 1));
+    manager.schedules.get_mut(&program_id).unwrap();
+    manager.save_schedules().await.unwrap();
+    // The UPDATE trigger does not fire for a row excluded by the `WHERE` clause, but the INSERT
+    // trigger fires before the conflict is found.
+    assert_eq!(count_writes(), 1);
+
+    manager.schedules.get_mut(&program_id).unwrap().state = RecordingScheduleState::Waiting;
+    manager.save_schedules().await.unwrap();
+    // The INSERT and UPDATE triggers for the same row.
+    assert_eq!(count_writes(), 2);
+
+    manager.schedules.remove(&program_id);
+    manager.save_schedules().await.unwrap();
+    assert_eq!(count_writes(), 1);
+
+    let mut done = schedule(101);
+    done.state = RecordingScheduleState::Finished;
+    manager.history.push(done);
+    manager.save_schedules().await.unwrap();
+    assert_eq!(count_writes(), 1);
+}
+
+#[test(tokio::test)]
+async fn test_requests_fail_if_database_cannot_be_opened() {
+    let now = Jst::now();
+
+    let temp_dir = TempDir::new().unwrap();
+    let config = config_for_test(temp_dir.path());
+    let path = make_database_path(&config).unwrap();
+    std::fs::write(&path, b"this is not a database, but a broken file").unwrap();
+
+    let system = System::new();
+    {
+        let manager = system.spawn_actor(recording_manager!(config.clone())).await;
+        let result = manager
+            .call(AddRecordingSchedule {
+                schedule: recording_schedule!(
+                    RecordingScheduleState::Scheduled,
+                    program!((0, 1, 1), now + Duration::try_hours(1).unwrap(), "1h"),
+                    service!((0, 1), "sv", channel_gr!("ch", "ch")),
+                    recording_options!("1.m2ts", 0)
+                ),
+            })
+            .await;
+        assert_matches!(result, Ok(Err(Error::SaveFailed(_))));
+        let schedules = manager.call(QueryRecordingSchedules).await.unwrap();
+        assert!(schedules.is_empty());
+    }
+
+    // It's left as it is.
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        b"this is not a database, but a broken file"
+    );
 }
 
 #[test]
@@ -923,7 +1284,7 @@ async fn test_stop_recording() {
                 schedule: recording_schedule!(
                     RecordingScheduleState::Scheduled,
                     program!(program_id, now, "1h"),
-                    service!((0, 1), "sv", channel_gr!("ch", "ch")),
+                    service!((0, 1), "sv", channel_gr!("ch", "live")),
                     recording_options!(content_filename, 0)
                 ),
             })
@@ -982,7 +1343,7 @@ async fn test_maintain_schedules() {
     assert!(!changed);
     assert_eq!(manager.schedules.len(), 1);
     assert_eq!(manager.history.len(), 0);
-    manager.schedules.clear();
+    manager.schedules.take_all();
 
     // won't be changed
     let states = [
@@ -1203,7 +1564,7 @@ async fn test_remove_record() {
                 schedule: recording_schedule!(
                     RecordingScheduleState::Scheduled,
                     program!(program_id, now, "1h"),
-                    service!((0, 1), "sv", channel_gr!("ch", "ch")),
+                    service!((0, 1), "sv", channel_gr!("ch", "live")),
                     recording_options!(content_filename, 0)
                 ),
             })
@@ -1493,7 +1854,7 @@ async fn test_recording_with_log_filter_info() {
                 schedule: recording_schedule!(
                     RecordingScheduleState::Scheduled,
                     program!(program_id, now, "1h"),
-                    service!((0, 1), "sv", channel_gr!("ch", "ch")),
+                    service!((0, 1), "sv", channel_gr!("ch", "live")),
                     recording_options!(content_filename, 0, "info")
                 ),
             })
@@ -1557,7 +1918,7 @@ async fn test_recording_with_log_filter_off() {
                 schedule: recording_schedule!(
                     RecordingScheduleState::Scheduled,
                     program!(program_id, now, "1h"),
-                    service!((0, 1), "sv", channel_gr!("ch", "ch")),
+                    service!((0, 1), "sv", channel_gr!("ch", "live")),
                     recording_options!(content_filename, 0, "off")
                 ),
             })
@@ -1753,6 +2114,14 @@ async fn test_update_schedules_by_epg_services() {
     let result = manager.add_schedule(schedule);
     assert_matches!(result, Ok(()));
 
+    // Both services are listed once before one of them is removed.
+    let services = indexmap! {
+        (0, 1).into() => service!((0, 1), "sv", channel_gr!("ch", "ch")),
+        (0, 2).into() => service!((0, 2), "sv", channel_gr!("ch", "ch")),
+    };
+    manager.update_schedules_by_epg_services(&services).await;
+    assert_eq!(manager.schedules.len(), 2);
+
     let services = indexmap! {
         (0, 1).into() => service!((0, 1), "test", channel_gr!("gr", "1")),
     };
@@ -1764,6 +2133,45 @@ async fn test_update_schedules_by_epg_services() {
 
     let changed = manager.update_schedules_by_epg_services(&services).await;
     assert!(!changed);
+}
+
+// The EPG has no service yet when it starts without the cache, and the first scan may fail for
+// some of the channels.  Schedules must not be regarded as removed in these cases.
+#[test(tokio::test)]
+async fn test_update_schedules_by_epg_services_not_listed_yet() {
+    let now = Jst::now();
+
+    let temp_dir = TempDir::new().unwrap();
+    let config = config_for_test(temp_dir.path());
+
+    let mut manager = recording_manager!(config);
+    let mut mock = MockRecordingFailedValidator::new();
+    mock.expect_emit().never();
+    manager.recording_failed.register(Emitter::new(mock));
+
+    for (nid, sid) in [(0, 1), (0, 2)] {
+        let schedule = recording_schedule!(
+            RecordingScheduleState::Scheduled,
+            program!((nid, sid, 1), now),
+            service!((nid, sid), "sv", channel_gr!("ch", "ch")),
+            recording_options!(format!("{sid}.m2ts"), 0)
+        );
+        assert_matches!(manager.add_schedule(schedule), Ok(()));
+    }
+
+    let changed = manager
+        .update_schedules_by_epg_services(&Default::default())
+        .await;
+    assert!(!changed);
+    assert_eq!(manager.schedules.len(), 2);
+
+    // The second service is missing.
+    let services = indexmap! {
+        (0, 1).into() => service!((0, 1), "sv", channel_gr!("ch", "ch")),
+    };
+    let changed = manager.update_schedules_by_epg_services(&services).await;
+    assert!(!changed);
+    assert_eq!(manager.schedules.len(), 2);
 }
 
 #[test(tokio::test)]
@@ -1875,6 +2283,136 @@ async fn test_update_schedules_by_epg_programs_rescheduled() {
     assert_matches!(manager.schedules.get(&(0, 1, 1).into()), Some(schedule) => {
         assert_matches!(schedule.state, RecordingScheduleState::Scheduled);
     });
+}
+
+#[test(tokio::test)]
+async fn test_update_schedules_by_epg_programs_back_to_queue() {
+    let now = Jst::now();
+    let future = now + Duration::try_hours(1).unwrap();
+    let past = now - Duration::try_minutes(1).unwrap();
+
+    let temp_dir = TempDir::new().unwrap();
+    let config = config_for_test(temp_dir.path());
+
+    let mut epg = MockEpg::new();
+    epg.expect_call().returning(move |_| {
+        Ok(Arc::new(indexmap! {
+            1.into() => program!((0, 1, 1), future, "1h"),
+            2.into() => program!((0, 1, 2), past, "1h"),
+        }))
+    });
+
+    let mut manager = recording_manager!(
+        config,
+        TunerManagerStub::default(),
+        epg,
+        OnairProgramManagerStub
+    );
+
+    // The start times don't change.
+    let mut mock = MockRecordingRescheduledValidator::new();
+    mock.expect_emit().never();
+    manager.recording_rescheduled.register(Emitter::new(mock));
+
+    for (eid, start_at) in [(1, future), (2, past)] {
+        let schedule = recording_schedule!(
+            RecordingScheduleState::Rescheduling,
+            program!((0, 1, eid), start_at, "1h"),
+            service!((0, 1), "sv", channel_gr!("ch", "ch")),
+            recording_options!(format!("{eid}.m2ts"), 0)
+        );
+        assert_matches!(manager.add_schedule(schedule), Ok(()));
+    }
+
+    let changed = manager
+        .update_schedules_by_epg_programs(now, (0, 1).into())
+        .await;
+    assert!(changed);
+    assert_eq!(
+        manager.schedules[&(0, 1, 1).into()].state,
+        RecordingScheduleState::Scheduled
+    );
+    // It should have started already.
+    assert_eq!(
+        manager.schedules[&(0, 1, 2).into()].state,
+        RecordingScheduleState::Rescheduling
+    );
+}
+
+// The program comes back in EIT[p/f] without changing its start time.
+#[test(tokio::test)]
+async fn test_rescheduling_schedule_is_recorded_when_on_air() {
+    // Saved times are in milliseconds.  Drop the rest so that the saved time doesn't differ.
+    let now = chrono::Timelike::with_nanosecond(&Jst::now(), 0).unwrap();
+    let program = program!((0, 1, 1), now, "1h");
+    test_onair_program_starts_recording(
+        RecordingScheduleState::Rescheduling,
+        program.clone(),
+        onair::OnairProgramChanged {
+            service_id: (0, 1).into(),
+            current: Some(Arc::new(program)),
+            next: None,
+        },
+    )
+    .await;
+}
+
+// Only the start time of the current program changes.
+#[test(tokio::test)]
+async fn test_start_time_change_of_current_program_is_not_lost() {
+    let now = Jst::now();
+    test_onair_program_starts_recording(
+        RecordingScheduleState::Scheduled,
+        program!((0, 1, 1), now + Duration::try_hours(1).unwrap(), "1h"),
+        onair::OnairProgramChanged {
+            service_id: (0, 1).into(),
+            current: Some(Arc::new(program!((0, 1, 1), now, "1h"))),
+            next: Some(Arc::new(program!((0, 1, 2), now, "1h"))),
+        },
+    )
+    .await;
+}
+
+/// Checks that `msg` makes a manager, which has loaded a schedule, start recording it.
+async fn test_onair_program_starts_recording(
+    state: RecordingScheduleState,
+    program: EpgProgram,
+    msg: onair::OnairProgramChanged,
+) {
+    let temp_dir = TempDir::new().unwrap();
+    let config = config_for_test(temp_dir.path());
+
+    let schedule = recording_schedule!(
+        state,
+        program,
+        service!((0, 1), "sv", channel_gr!("ch", "ch")),
+        recording_options!("1.m2ts", 0)
+    );
+    let mut manager = recording_manager!(config.clone());
+    manager.add_schedule(schedule).unwrap();
+    manager.save_schedules().await.unwrap();
+
+    let notify = Arc::new(Notify::new());
+    let notify2 = notify.clone();
+    let mut started = MockRecordingStartedValidator::new();
+    started
+        .expect_emit()
+        .times(1)
+        .returning(move |_| notify2.notify_one());
+
+    let system = System::new();
+    {
+        let manager = system.spawn_actor(recording_manager!(config.clone())).await;
+        let result = manager
+            .call(RegisterEmitter::RecordingStarted(Emitter::new(started)))
+            .await;
+        assert_matches!(result, Ok(_));
+
+        manager.emit(msg).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), notify.notified())
+            .await
+            .expect("recording doesn't start");
+    }
 }
 
 #[test(tokio::test)]
@@ -2076,15 +2614,13 @@ async fn test_check_records_has_content_sha256() {
     let content_path = make_content_path(&config, &record).unwrap();
     assert!(file_util::save_data(b"0123456789", &content_path));
 
-    let mut emitter = MockCalculateSha256Validator::new();
-    emitter.expect_emit().never();
-
     let mut broken = MockRecordBrokenValidator::new();
     broken.expect_emit().never();
 
     let mut manager = recording_manager!(config);
     manager.record_broken.register(Emitter::new(broken));
-    manager.check_records(Emitter::new(emitter)).await;
+    let requests = manager.check_records().await;
+    assert!(requests.is_empty());
 }
 
 #[test(tokio::test)]
@@ -2100,15 +2636,13 @@ async fn test_check_records_not_has_content_sha256() {
     let content_path = make_content_path(&config, &record).unwrap();
     assert!(file_util::save_data(b"0123456789", &content_path));
 
-    let mut emitter = MockCalculateSha256Validator::new();
-    emitter.expect_emit().returning(|_| ()).once();
-
     let mut broken = MockRecordBrokenValidator::new();
     broken.expect_emit().never();
 
     let mut manager = recording_manager!(config);
     manager.record_broken.register(Emitter::new(broken));
-    manager.check_records(Emitter::new(emitter)).await;
+    let requests = manager.check_records().await;
+    assert_eq!(requests.len(), 1);
 }
 
 #[test(tokio::test)]
@@ -2121,15 +2655,13 @@ async fn test_check_records_no_content_file() {
     let record_path = make_record_path(&config, &id).unwrap();
     assert!(file_util::save_json(&record, &record_path));
 
-    let mut emitter = MockCalculateSha256Validator::new();
-    emitter.expect_emit().never();
-
     let mut broken = MockRecordBrokenValidator::new();
     broken.expect_emit().never();
 
     let mut manager = recording_manager!(config);
     manager.record_broken.register(Emitter::new(broken));
-    manager.check_records(Emitter::new(emitter)).await;
+    let requests = manager.check_records().await;
+    assert!(requests.is_empty());
 }
 
 #[test(tokio::test)]
@@ -2141,15 +2673,74 @@ async fn test_check_records_broken() {
     let record_path = make_record_path(&config, &id).unwrap();
     assert!(file_util::save_data(b"0123456789", &record_path));
 
-    let mut emitter = MockCalculateSha256Validator::new();
-    emitter.expect_emit().never();
-
     let mut broken = MockRecordBrokenValidator::new();
     broken.expect_emit().returning(|_| ()).once();
 
     let mut manager = recording_manager!(config);
     manager.record_broken.register(Emitter::new(broken));
-    manager.check_records(Emitter::new(emitter)).await;
+    let requests = manager.check_records().await;
+    assert!(requests.is_empty());
+}
+
+// Creates finished records without SHA-256 and returns their paths.
+fn create_records_without_sha256(config: &Config, num_records: usize) -> Vec<PathBuf> {
+    (0..num_records)
+        .map(|n| {
+            let id = RecordId(format!("{n:032X}"));
+            let record = record!(finished: id.value());
+            // Not `file_util::save_json()`, which syncs each file to the disk.
+            let record_path = make_record_path(config, &id).unwrap();
+            std::fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+            let content_path = make_content_path(config, &record).unwrap();
+            std::fs::write(content_path, b"0123456789").unwrap();
+            record_path
+        })
+        .collect()
+}
+
+#[test(tokio::test)]
+async fn test_started_calculates_sha256_of_records() {
+    let temp_dir = TempDir::new().unwrap();
+    let config = config_for_test(temp_dir.path());
+    let record_paths = create_records_without_sha256(&config, 3);
+
+    let system = System::new();
+    {
+        let _manager = system.spawn_actor(recording_manager!(config.clone())).await;
+
+        timeout(async {
+            for record_path in record_paths.iter() {
+                loop {
+                    // The record may be being overwritten.
+                    if let Ok((record, _)) = load_record(&config, record_path).await {
+                        if record.content_sha256.is_some() {
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }
+        })
+        .await;
+    }
+    system.shutdown().await;
+}
+
+// The mailbox of an actor holds 256 messages, and RecordingManager and Sha256Calculator send
+// messages to each other while records without SHA-256 are processed at startup.
+#[test(tokio::test)]
+async fn test_started_with_many_records_without_sha256() {
+    let temp_dir = TempDir::new().unwrap();
+    let config = config_for_test(temp_dir.path());
+    create_records_without_sha256(&config, 600);
+
+    let system = System::new();
+    {
+        let manager = system.spawn_actor(recording_manager!(config.clone())).await;
+        let result = timeout(manager.call(QueryRecordingSchedules)).await;
+        assert_matches!(result, Ok(_));
+    }
+    system.shutdown().await;
 }
 
 fn config_for_test<P: AsRef<Path>>(dir: P) -> Arc<Config> {
@@ -2274,14 +2865,5 @@ mockall::mock! {
     #[async_trait]
     impl Emit<ContentSha256Calculated> for ContentSha256CalculatedValidator {
         async fn emit(&self, msg: ContentSha256Calculated);
-    }
-}
-
-mockall::mock! {
-    CalculateSha256Validator {}
-
-    #[async_trait]
-    impl Emit<CalculateSha256> for CalculateSha256Validator {
-        async fn emit(&self, msg: CalculateSha256);
     }
 }

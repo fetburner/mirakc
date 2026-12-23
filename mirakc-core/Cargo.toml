@@ -72,3 +72,4 @@ pretty_assertions = "1.4.1"
 static_assertions = "1.1.0"
 tempfile = "3.27.0"
 test-log = { version = "0.2.21", default-features = false, features = ["trace"] }
+tokio = { version = "1.54.1", features = ["test-util"] }

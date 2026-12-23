@@ -1,5 +1,6 @@
 mod content_source;
 mod sha256;
+mod store;
 
 #[cfg(test)]
 mod tests;
@@ -64,8 +65,13 @@ use crate::tuner::TunerSubscriptionId;
 
 use content_source::open_content_stream;
 use content_source::write_content;
+use sha256::BackfillSha256;
 use sha256::CalculateSha256;
 use sha256::Sha256Calculator;
+use store::History;
+use store::ScheduleStore;
+use store::Schedules;
+pub use store::make_database_path;
 
 const EXIT_RETRY: i32 = 222;
 
@@ -74,6 +80,7 @@ const EXIT_RETRY: i32 = 222;
 const PREP_SECS: i64 = 15;
 const MAX_DELAY_HOURS: i64 = 15;
 const MAX_HISTORY_RETAIN_HOURS: i64 = 72;
+const SAVE_RETRY_SECS: u64 = 10;
 
 pub struct RecordingManager<T, E, O> {
     config: Arc<Config>,
@@ -91,10 +98,17 @@ pub struct RecordingManager<T, E, O> {
     // * A hash map for a quick access to each recording schedule by a program
     //   ID
     queue: BinaryHeap<QueueItem>,
-    schedules: HashMap<ProgramId, RecordingSchedule>,
-    history: Vec<RecordingSchedule>,
+    schedules: Schedules,
+    history: History,
+    store: ScheduleStore,
     recorders: HashMap<ProgramId, Recorder>,
     timer_token: Option<CancellationToken>,
+    // Set while the schedules in memory have not been saved and a retry is waiting.
+    save_retry_token: Option<CancellationToken>,
+
+    // Services which the EPG has listed since startup.  Only these can be removed from the EPG.
+    // The EPG may not have a service yet, e.g. when it starts without its cache.
+    listed_services: HashSet<ServiceId>,
 
     recording_started: EmitterRegistry<RecordingStarted>,
     recording_stopped: EmitterRegistry<RecordingStopped>,
@@ -118,8 +132,11 @@ impl<T, E, O> RecordingManager<T, E, O> {
             queue: Default::default(),
             schedules: Default::default(),
             history: Default::default(),
+            store: Default::default(),
             recorders: Default::default(),
             timer_token: None,
+            save_retry_token: None,
+            listed_services: Default::default(),
             recording_started: Default::default(),
             recording_stopped: Default::default(),
             recording_failed: Default::default(),
@@ -134,62 +151,56 @@ impl<T, E, O> RecordingManager<T, E, O> {
 }
 
 impl<T, E, O> RecordingManager<T, E, O> {
-    fn load_schedules(&mut self) {
-        fn do_load(path: &Path) -> Result<Vec<RecordingSchedule>, Error> {
-            let file = std::fs::File::open(path)?;
-            Ok(serde_json::from_reader(file)?)
-        }
-
-        let path = match make_schedules_path(&self.config) {
-            Some(path) if path.exists() => path,
-            _ => return,
-        };
-
-        match do_load(&path) {
-            Ok(schedules) => {
-                tracing::info!(?path, "Loaded");
-                for schedule in schedules.into_iter() {
-                    if schedule.is_done() {
-                        self.history.push(schedule);
-                    } else {
-                        let program_id = schedule.program.id;
-                        // Some of schedules may be expired, but `add_schedule()` doesn't check
-                        // that.
-                        match self.add_schedule(schedule) {
-                            Ok(_) => (),
-                            Err(err @ Error::AlreadyExists) => {
-                                // This error may happen when user changes schedules.json by hand.
-                                // We just output the warning message, ignore the schedule and
-                                // don't emit a RecordingFailed message.
-                                tracing::warn!(%err, %program_id, "Already added, ignore");
-                            }
-                            Err(_) => unreachable!(),
-                        }
-                    }
-                }
-            }
-            Err(err) => {
-                tracing::warn!(%err, ?path, "Failed to load");
-            }
+    async fn load_schedules(&mut self) {
+        let result = self
+            .store
+            .load(&self.config, &mut self.schedules, &mut self.history)
+            .await;
+        match result {
+            Ok(_) => tracing::info!(
+                schedules.len = self.schedules.len(),
+                history.len = self.history.len(),
+                "Loaded schedules",
+            ),
+            Err(err) => tracing::error!(%err, "Failed to load schedules"),
         }
     }
 
-    fn save_schedules(&self) {
-        let path = match make_schedules_path(&self.config) {
-            Some(path) => path,
-            None => return,
-        };
-
-        let schedules = self
-            .schedules
-            .values()
-            .chain(self.history.iter())
-            .collect_vec();
-        if file_util::save_json(&schedules, &path) {
-            tracing::info!(schedules.len = schedules.len(), "Saved schedules");
-        } else {
-            tracing::error!("Failed to save schedules");
+    // Writes only the schedules which have changed since the last successful saving.
+    async fn save_schedules(&mut self) -> Result<(), Error> {
+        let result = self
+            .store
+            .save(&self.config, &mut self.schedules, &mut self.history)
+            .await;
+        match result {
+            Ok(rows) => tracing::info!(rows, "Saved schedules"),
+            Err(err) => {
+                tracing::error!(%err, "Failed to save schedules");
+                return Err(Error::SaveFailed("schedules"));
+            }
         }
+
+        if let Some(token) = self.save_retry_token.take() {
+            token.cancel();
+        }
+        Ok(())
+    }
+
+    // Used for changes which mirakc makes by itself.  They cannot be rejected, so the saving is
+    // retried until it succeeds.  Requests from clients are rejected instead.
+    async fn save_schedules_or_retry<C>(&mut self, ctx: &C)
+    where
+        C: Spawn + EmitterFactory<SaveSchedules>,
+    {
+        if self.save_schedules().await.is_ok() || self.save_retry_token.is_some() {
+            return;
+        }
+        let emitter = ctx.emitter();
+        let (_, token) = ctx.spawn_task(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(SAVE_RETRY_SECS)).await;
+            emitter.emit(SaveSchedules).await;
+        });
+        self.save_retry_token = Some(token);
     }
 
     fn rebuild_queue(&mut self) {
@@ -362,11 +373,11 @@ impl<T, E, O> RecordingManager<T, E, O> {
         }
     }
 
-    // For testing purposes, we pass an emitter instead of using self.sha256calculator directly in
-    // this method.
-    async fn check_records(&self, emitter: Emitter<CalculateSha256>) {
+    // Returns requests for the records whose SHA-256 has not yet been calculated.
+    async fn check_records(&self) -> Vec<CalculateSha256> {
         debug_assert!(self.config.recording.is_records_api_enabled());
         let records_dir = self.config.recording.records_dir.as_ref().unwrap();
+        let mut requests = vec![];
 
         for record_path in glob_records(records_dir) {
             match load_record(&self.config, &record_path).await {
@@ -375,14 +386,11 @@ impl<T, E, O> RecordingManager<T, E, O> {
                 }
                 Ok((record, Some(_))) => {
                     // The content file exists, but its SHA-256 has not yet been calculated.
-                    // Send a CalculateSha256 message to Sha256Calculator.
                     let content_path = make_content_path(&self.config, &record).unwrap();
-                    emitter
-                        .emit(CalculateSha256 {
-                            record_id: record.id.clone(),
-                            content_path,
-                        })
-                        .await;
+                    requests.push(CalculateSha256 {
+                        record_id: record.id.clone(),
+                        content_path,
+                    });
                 }
                 Ok((_record, None)) => {
                     // No content file, nothing to do.
@@ -396,6 +404,8 @@ impl<T, E, O> RecordingManager<T, E, O> {
                 }
             }
         }
+
+        requests
     }
 }
 
@@ -465,19 +475,33 @@ where
             return;
         }
 
-        self.load_schedules();
+        self.load_schedules().await;
         self.rebuild_queue();
         self.set_timer(ctx);
 
         if self.config.recording.is_records_api_enabled() {
-            debug_assert!(self.sha256_calculator.is_some());
-            let emitter = self.sha256_calculator.as_ref().unwrap().emitter();
-            self.check_records(emitter).await;
+            let calculator = self.sha256_calculator.clone().unwrap();
+            let requests = self.check_records().await;
+            // Don't wait for them here.  `Sha256Calculator` sends the results back to this actor,
+            // which cannot receive them until this method returns.
+            ctx.spawn_task(async move {
+                for request in requests {
+                    if let Err(err) = calculator.call(BackfillSha256(request)).await {
+                        tracing::warn!(?err, "Stop calculating SHA-256 of the remaining records");
+                        break;
+                    }
+                }
+            });
         }
     }
 
     async fn stopping(&mut self, _ctx: &mut Context<Self>) {
         tracing::debug!("Stopping...");
+        if self.save_retry_token.is_some() {
+            // The last chance.  The error has been logged.
+            let _ = self.save_schedules().await;
+        }
+        self.store.close().await;
     }
 
     async fn stopped(&mut self, _ctx: &mut Context<Self>) {
@@ -619,10 +643,17 @@ where
         );
         let program_id = msg.schedule.program.id;
         self.add_schedule(msg.schedule)?;
+        if let Err(err) = self.save_schedules().await {
+            self.schedules.remove(&program_id);
+            return Err(err);
+        }
         // TODO: `schedule` should be updated before adding it.
-        self.update_schedule_with_onair_program(program_id.into())
-            .await;
-        self.save_schedules();
+        if self
+            .update_schedule_with_onair_program(program_id.into())
+            .await
+        {
+            self.save_schedules_or_retry(ctx).await;
+        }
         self.rebuild_queue();
         self.set_timer(ctx);
         self.query_schedule(program_id)
@@ -633,19 +664,23 @@ impl<T, E, O> RecordingManager<T, E, O>
 where
     O: Call<onair::QueryOnairProgram>,
 {
-    async fn update_schedule_with_onair_program(&mut self, service_id: ServiceId) {
+    // Returns `true` if any schedule may have been updated.
+    async fn update_schedule_with_onair_program(&mut self, service_id: ServiceId) -> bool {
+        let mut updated = false;
         let msg = onair::QueryOnairProgram { service_id };
         match self.onair_program_tracker.call(msg).await {
             Ok(Ok(onair_program)) => {
                 if let Some(program) = onair_program.current {
                     // The start time in EIT[p/f] may be undefined.
                     if program.start_at.is_some() {
+                        updated |= self.schedules.contains_key(&program.id);
                         self.update_schedule_by_onair_program(program).await;
                     }
                 }
                 if let Some(program) = onair_program.next {
                     // The start time in EIT[p/f] may be undefined.
                     if program.start_at.is_some() {
+                        updated |= self.schedules.contains_key(&program.id);
                         self.update_schedule_by_onair_program(program).await;
                     }
                 }
@@ -661,6 +696,7 @@ where
                 );
             }
         }
+        updated
     }
 }
 
@@ -719,10 +755,14 @@ where
         let program_id = msg.program_id;
         match self.schedules.remove(&program_id) {
             Some(schedule) => {
+                if let Err(err) = self.save_schedules().await {
+                    self.schedules.insert(program_id, schedule);
+                    return Err(err);
+                }
+                // Stop it only after the removal is saved, because it cannot be undone.
                 if schedule.is_recording() {
                     let _ = self.stop_recorder(program_id);
                 }
-                self.save_schedules();
                 self.rebuild_queue();
                 self.set_timer(ctx);
                 Ok(schedule)
@@ -774,7 +814,7 @@ impl<T, E, O> RecordingManager<T, E, O> {
 // remove recording schedules
 
 #[derive(Message)]
-#[reply()]
+#[reply(Result<(), Error>)]
 pub struct RemoveRecordingSchedules {
     pub target: RemovalTarget,
 }
@@ -806,32 +846,42 @@ where
         ctx: &mut Context<Self>,
     ) -> <RemoveRecordingSchedules as Message>::Reply {
         tracing::debug!(msg.name = "RemoveRecordingSchedules", ?msg.target);
-        self.remove_schedules(msg.target, Jst::now());
-        self.save_schedules();
+        let removed = self.remove_schedules(msg.target, Jst::now());
+        if let Err(err) = self.save_schedules().await {
+            for schedule in removed.into_iter() {
+                self.schedules.insert(schedule.program.id, schedule);
+            }
+            return Err(err);
+        }
+        // Stop them only after the removal is saved, because it cannot be undone.
+        for schedule in removed.iter().filter(|s| s.is_recording()) {
+            let _ = self.stop_recorder(schedule.program.id);
+        }
         self.rebuild_queue();
         self.set_timer(ctx);
+        Ok(())
     }
 }
 
 impl<T, E, O> RecordingManager<T, E, O> {
-    fn remove_schedules(&mut self, target: RemovalTarget, now: DateTime<Jst>) {
+    // Returns the removed schedules.  Recorders of them are not stopped.
+    fn remove_schedules(
+        &mut self,
+        target: RemovalTarget,
+        now: DateTime<Jst>,
+    ) -> Vec<RecordingSchedule> {
         match target {
             RemovalTarget::All => self.clear_schedules(),
             RemovalTarget::Tag(tag) => self.remove_schedules_by_tag(&tag, now),
         }
     }
 
-    fn clear_schedules(&mut self) {
+    fn clear_schedules(&mut self) -> Vec<RecordingSchedule> {
         tracing::info!("Remove all schedules");
-        let schedules = std::mem::take(&mut self.schedules);
-        for schedule in schedules.into_values() {
-            if schedule.is_recording() {
-                let _ = self.stop_recorder(schedule.program.id);
-            }
-        }
+        self.schedules.take_all()
     }
 
-    fn remove_schedules_by_tag(&mut self, tag: &str, now: DateTime<Jst>) {
+    fn remove_schedules_by_tag(&mut self, tag: &str, now: DateTime<Jst>) -> Vec<RecordingSchedule> {
         use RecordingScheduleState::*;
 
         // No notification message will be emitted.
@@ -839,9 +889,9 @@ impl<T, E, O> RecordingManager<T, E, O> {
 
         let prep_time = Duration::try_seconds(PREP_SECS).unwrap();
         tracing::info!(tag, "Remove tagged schedules");
-        self.schedules.retain(|_, schedule| {
+        let removable = |schedule: &RecordingSchedule| {
             if !schedule.tags.contains(tag) {
-                return true;
+                return false;
             }
             // Schedules in "Tracking", "Waiting" and "Recording" are retained.
             match schedule.state {
@@ -849,18 +899,28 @@ impl<T, E, O> RecordingManager<T, E, O> {
                     let start_time = schedule.program.start_at.unwrap();
                     // Always retain schedules which will start soon
                     // (or have already started).
-                    start_time - now <= prep_time
+                    start_time - now > prep_time
                 }
                 Tracking | Waiting | Recording => {
                     // Always retained.
-                    true
+                    false
                 }
                 Rescheduling | Finished | Failed => {
                     // Always removed.
-                    false
+                    true
                 }
             }
-        });
+        };
+        let program_ids = self
+            .schedules
+            .iter()
+            .filter(|(_, schedule)| removable(schedule))
+            .map(|(&program_id, _)| program_id)
+            .collect_vec();
+        program_ids
+            .into_iter()
+            .filter_map(|program_id| self.schedules.remove(&program_id))
+            .collect()
     }
 }
 
@@ -897,14 +957,14 @@ where
 
 impl<T, E, O> RecordingManager<T, E, O> {
     fn query_history(&self) -> Vec<RecordingSchedule> {
-        self.history.clone()
+        self.history.to_vec()
     }
 }
 
 // delete recording history
 
 #[derive(Message)]
-#[reply()]
+#[reply(Result<(), Error>)]
 pub struct DeleteRecordingHistory;
 
 #[async_trait]
@@ -928,14 +988,12 @@ where
         _ctx: &mut Context<Self>,
     ) -> <DeleteRecordingHistory as Message>::Reply {
         tracing::debug!(msg.name = "DeleteRecordingHistory");
-        self.delete_history();
-        self.save_schedules();
-    }
-}
-
-impl<T, E, O> RecordingManager<T, E, O> {
-    fn delete_history(&mut self) {
-        self.history.clear();
+        let history = self.history.take();
+        if let Err(err) = self.save_schedules().await {
+            self.history.restore(history);
+            return Err(err);
+        }
+        Ok(())
     }
 }
 
@@ -1047,9 +1105,14 @@ where
         );
         let program_id = msg.schedule.program.id;
         self.add_schedule(msg.schedule)?;
+        // Don't start recording unless the schedule is saved.
+        if let Err(err) = self.save_schedules().await {
+            self.schedules.remove(&program_id);
+            return Err(err);
+        }
         self.start_recording(program_id, ctx.address().clone(), ctx)
             .await;
-        self.save_schedules();
+        self.save_schedules_or_retry(ctx).await;
         Ok(())
     }
 }
@@ -1101,6 +1164,33 @@ where
     }
 }
 
+// save schedules
+
+#[derive(Message)]
+struct SaveSchedules;
+
+#[async_trait]
+impl<T, E, O> Handler<SaveSchedules> for RecordingManager<T, E, O>
+where
+    T: Clone + Send + Sync + 'static,
+    T: Call<tuner::RegisterEmitter>,
+    T: Call<StartStreaming>,
+    T: TriggerFactory<StopStreaming>,
+    E: Send + Sync + 'static,
+    E: Call<QueryClock>,
+    E: Call<QueryPrograms>,
+    E: Call<QueryService>,
+    E: Call<epg::RegisterEmitter>,
+    O: Clone + Send + Sync + 'static,
+    O: Call<onair::RegisterEmitter>,
+{
+    async fn handle(&mut self, _msg: SaveSchedules, ctx: &mut Context<Self>) {
+        tracing::debug!(msg.name = "SaveSchedules");
+        self.save_retry_token = None;
+        self.save_schedules_or_retry(ctx).await;
+    }
+}
+
 // process recording
 
 #[derive(Message)]
@@ -1148,7 +1238,7 @@ where
 
         self.set_timer(ctx);
         if changed {
-            self.save_schedules();
+            self.save_schedules_or_retry(ctx).await;
         }
     }
 }
@@ -1236,17 +1326,13 @@ impl<T, E, O> RecordingManager<T, E, O> {
     fn maintain_history(&mut self, now: DateTime<Jst>) -> bool {
         let max_delay = Duration::try_hours(MAX_HISTORY_RETAIN_HOURS).unwrap();
 
-        let len = self.history.len();
-
-        self.history.retain(|schedule| {
-            use RecordingScheduleState::*;
-            debug_assert!(matches!(schedule.state, Finished | Failed));
-            schedule.program.start_at.unwrap() + max_delay > now
-        });
+        debug_assert!(self.history.iter().all(|schedule| matches!(
+            schedule.state,
+            RecordingScheduleState::Finished | RecordingScheduleState::Failed
+        )));
 
         // No SSE event is sent.
-
-        self.history.len() != len
+        self.history.expire(now - max_delay)
     }
 }
 
@@ -2023,11 +2109,11 @@ where
     O: Clone + Send + Sync + 'static,
     O: Call<onair::RegisterEmitter>,
 {
-    async fn handle(&mut self, msg: RecordingStopped, _ctx: &mut Context<Self>) {
+    async fn handle(&mut self, msg: RecordingStopped, ctx: &mut Context<Self>) {
         tracing::debug!(msg.name = "RecordingStopped", %msg.program_id);
         let changed = self.handle_recording_stopped(msg.program_id).await;
         if changed {
-            self.save_schedules();
+            self.save_schedules_or_retry(ctx).await;
         }
     }
 }
@@ -2334,7 +2420,7 @@ where
         tracing::debug!(msg.name = "TunerAvailable");
         let changed = self.handle_tuner_available(&msg.channel_types);
         if changed {
-            self.save_schedules();
+            self.save_schedules_or_retry(ctx).await;
             self.rebuild_queue();
             self.set_timer(ctx);
         }
@@ -2347,14 +2433,16 @@ impl<T, E, O> RecordingManager<T, E, O> {
         // Change the state of all recording schedules waiting for a tuner with the same channel
         // type.  However, only the first schedule in the queue matching that channel type will be
         // allocated a tuner; the others will return to waiting.
-        for schedule in self
+        let program_ids = self
             .schedules
-            .values_mut()
+            .values()
             .filter(|schedule| matches!(schedule.state, RecordingScheduleState::Waiting))
             .filter(|schedule| channel_types.contains(&schedule.service.channel.channel_type))
-        {
-            tracing::info!(%schedule.program.id, "Tuner available, retry recording");
-            schedule.state = RecordingScheduleState::Scheduled;
+            .map(|schedule| schedule.program.id)
+            .collect_vec();
+        for program_id in program_ids {
+            tracing::info!(schedule.program.id = %program_id, "Tuner available, retry recording");
+            self.schedules.get_mut(&program_id).unwrap().state = RecordingScheduleState::Scheduled;
             changed = true;
         }
 
@@ -2383,7 +2471,7 @@ where
         tracing::debug!(msg.name = "ServicesUpdated");
         let changed = self.update_schedules_by_epg_services(&msg.services).await;
         if changed {
-            self.save_schedules();
+            self.save_schedules_or_retry(ctx).await;
             self.rebuild_queue();
             self.set_timer(ctx);
         }
@@ -2397,27 +2485,29 @@ impl<T, E, O> RecordingManager<T, E, O> {
     ) -> bool {
         let mut changed = false;
         let mut removed = vec![];
-        self.schedules.retain(|&program_id, schedule| {
+        self.listed_services.extend(services.keys().copied());
+        for program_id in self.schedules.keys().copied().collect_vec() {
+            let schedule = &self.schedules[&program_id];
             if schedule.is_recording() {
-                return true;
+                continue;
             }
             let service_id = ServiceId::from(program_id);
             match services.get(&service_id) {
                 Some(service) => {
                     if schedule.service != *service {
-                        schedule.service = service.clone();
+                        self.schedules.get_mut(&program_id).unwrap().service = service.clone();
                         changed = true;
                     }
-                    true
                 }
-                None => {
-                    tracing::warn!(%schedule.program.id, "Removed from EPG");
+                None if self.listed_services.contains(&service_id) => {
+                    tracing::warn!(schedule.program.id = %program_id, "Removed from EPG");
+                    self.schedules.remove(&program_id);
                     removed.push(program_id);
                     changed = true;
-                    false
                 }
+                None => {}
             }
-        });
+        }
 
         // TODO: add removed schedule to the history.
         for &program_id in removed.iter() {
@@ -2456,7 +2546,7 @@ where
             .update_schedules_by_epg_programs(now, msg.service_id)
             .await;
         if changed {
-            self.save_schedules();
+            self.save_schedules_or_retry(ctx).await;
             self.rebuild_queue();
             self.set_timer(ctx);
         }
@@ -2484,13 +2574,16 @@ where
         let mut removed = vec![];
         let mut rescheduled = vec![];
 
-        for (&program_id, schedule) in self.schedules.iter_mut() {
-            if ServiceId::from(program_id) != service_id {
-                continue;
-            }
-            if schedule.is_recording() {
-                continue;
-            }
+        let program_ids = self
+            .schedules
+            .iter()
+            .filter(|&(&program_id, schedule)| {
+                ServiceId::from(program_id) == service_id && !schedule.is_recording()
+            })
+            .map(|(&program_id, _)| program_id)
+            .collect_vec();
+
+        for program_id in program_ids {
             let program = match programs.get(&program_id.eid()) {
                 Some(program) => program,
                 None => {
@@ -2502,9 +2595,21 @@ where
             if let Some(end_time) = program.end_at() {
                 // REMARK: `programs` contains TV programs already ended.
                 if end_time > now {
+                    let schedule = self.schedules.get_mut(&program_id).unwrap();
                     if program.start_at != schedule.program.start_at {
                         schedule.state = RecordingScheduleState::Scheduled;
                         rescheduled.push(program_id);
+                    } else if schedule.state == RecordingScheduleState::Rescheduling
+                        && program.start_at.is_some_and(|start_at| start_at > now)
+                    {
+                        // It hasn't started yet, so wait for it again.  A program which should
+                        // have started is left to the on-air program tracker, otherwise recording
+                        // it would be retried over and over.
+                        tracing::info!(
+                            schedule.program.id = %program_id,
+                            "Back to the recording queue",
+                        );
+                        schedule.state = RecordingScheduleState::Scheduled;
                     }
                     schedule.program = program.clone();
                     changed = true;
@@ -2556,17 +2661,17 @@ where
         // The start time in EIT[p/f] may be undefined.
         if let Some(program) = msg.current {
             if program.start_at.is_some() {
-                changed = self.update_schedule_by_onair_program(program).await;
+                changed |= self.update_schedule_by_onair_program(program).await;
             }
         }
         if let Some(program) = msg.next {
             if program.start_at.is_some() {
-                changed = self.update_schedule_by_onair_program(program).await;
+                changed |= self.update_schedule_by_onair_program(program).await;
             }
         }
 
         if changed {
-            self.save_schedules();
+            self.save_schedules_or_retry(ctx).await;
             self.rebuild_queue();
             self.set_timer(ctx);
         }
@@ -2574,15 +2679,18 @@ where
 }
 
 impl<T, E, O> RecordingManager<T, E, O> {
+    // Returns `true` if the queue has to be rebuilt.
     async fn update_schedule_by_onair_program(&mut self, program: Arc<EpgProgram>) -> bool {
         use RecordingScheduleState::*;
 
         let mut rescheduled = false;
+        let mut back_to_queue = false;
 
         if let Some(schedule) = self.schedules.get_mut(&program.id) {
             match schedule.state {
                 Scheduled | Waiting | Rescheduling => {
                     rescheduled = schedule.program.start_at != program.start_at;
+                    back_to_queue = !schedule.is_ready_for_recording();
                     schedule.program = (*program).clone();
                     schedule.state = Tracking;
                     tracing::info!(
@@ -2609,7 +2717,7 @@ impl<T, E, O> RecordingManager<T, E, O> {
             self.emit_recording_rescheduled(program.id).await;
         }
 
-        rescheduled
+        rescheduled || back_to_queue
     }
 }
 
@@ -2684,11 +2792,6 @@ impl RecordingSchedule {
     fn is_recording(&self) -> bool {
         use RecordingScheduleState::*;
         matches!(self.state, Recording)
-    }
-
-    fn is_done(&self) -> bool {
-        use RecordingScheduleState::*;
-        matches!(self.state, Finished | Failed)
     }
 }
 
@@ -2786,6 +2889,9 @@ pub enum RecordingScheduleState {
     /// ### Transitions
     ///
     /// - The start time of the TV program has changed via EPG
+    ///   ([`RecordingManager::update_schedules_by_epg_programs`])
+    ///   => [`Scheduled`]
+    /// - The TV program has not started yet according to EPG
     ///   ([`RecordingManager::update_schedules_by_epg_programs`])
     ///   => [`Scheduled`]
     /// - The TV program has started or is about to start
@@ -3038,14 +3144,6 @@ fn get_first_error(results: &[std::io::Result<ExitStatus>]) -> Option<i32> {
             _ => None,
         })
         .find(|&code| code != 0)
-}
-
-pub fn make_schedules_path(config: &Config) -> Option<PathBuf> {
-    config
-        .recording
-        .basedir
-        .as_ref()
-        .map(|basedir| basedir.join("schedules.v1.json"))
 }
 
 fn make_record_path(config: &Config, record_id: &RecordId) -> Option<PathBuf> {
