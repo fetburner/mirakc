@@ -1816,6 +1816,37 @@ async fn test_remove_record() {
 }
 
 #[test(tokio::test)]
+async fn test_purge_keeps_record_if_content_cannot_be_removed() {
+    let temp_dir = TempDir::new().unwrap();
+    let config = config_for_test(temp_dir.path());
+    let records_dir = config.recording.records_dir.clone().unwrap();
+    let content_path = config.recording.basedir.clone().unwrap().join("1.m2ts");
+
+    let mut manager = recording_manager!(config);
+    let mut removed = MockRecordRemovedValidator::new();
+    removed.expect_emit().times(1).returning(|_| ());
+    manager.record_removed.register(Emitter::new(removed));
+
+    let record = record!(finished: "1");
+    let record_path = records_dir.join("1.record.json");
+    assert!(file_util::save_json(&record, &record_path));
+    // `remove_file()` fails on a directory.
+    std::fs::create_dir(&content_path).unwrap();
+
+    let result = manager.remove_record(&record.id, true).await;
+    assert_matches!(result, Ok((false, false)));
+    assert!(record_path.exists());
+
+    // The same request succeeds after the problem is gone.
+    std::fs::remove_dir(&content_path).unwrap();
+    std::fs::write(&content_path, b"content").unwrap();
+    let result = manager.remove_record(&record.id, true).await;
+    assert_matches!(result, Ok((true, true)));
+    assert!(!record_path.exists());
+    assert!(!content_path.exists());
+}
+
+#[test(tokio::test)]
 async fn test_open_content() {
     let temp_dir = TempDir::new().unwrap();
     let config = config_for_test(temp_dir.path());
