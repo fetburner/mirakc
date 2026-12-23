@@ -1,7 +1,7 @@
 //! SQLite is linked in order to evaluate whether mirakc should use it for storage.
 //!
-//! [`Database`] is the base on which schedules and records will be stored.  Nothing is stored in
-//! it yet.  See docs/sqlite-evaluation.md.
+//! [`Database`] is the base on which schedules and records are stored.  Only schedules and their
+//! history are stored so far.  See docs/sqlite-evaluation.md.
 //!
 //! SQLite is a synchronous library.  All the calls are made on two dedicated threads, one of which
 //! holds the only connection that writes, so that neither a slow write nor a checkpoint blocks the

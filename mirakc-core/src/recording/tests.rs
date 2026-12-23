@@ -66,8 +66,8 @@ fn deserialize_legacy_failed_reason_field() {
     ));
 }
 
-#[test]
-fn test_save_and_load() {
+#[test(tokio::test)]
+async fn test_save_and_load() {
     let now = Jst::now();
 
     let temp_dir = TempDir::new().unwrap();
@@ -104,11 +104,11 @@ fn test_save_and_load() {
 
     let num_schedules = manager.schedules.len();
 
-    assert_matches!(manager.save_schedules(), Ok(()));
-    assert!(make_schedules_path(&config).unwrap().is_file());
+    assert_matches!(manager.save_schedules().await, Ok(()));
+    assert!(make_database_path(&config).unwrap().is_file());
 
     let mut manager = recording_manager!(config.clone());
-    manager.load_schedules();
+    manager.load_schedules().await;
     assert_eq!(manager.schedules.len(), num_schedules);
     assert!(manager.schedules.contains_key(&(0, 1, 1).into()));
     assert!(manager.schedules.contains_key(&(0, 1, 2).into()));
@@ -142,8 +142,8 @@ async fn test_requests_fail_if_schedules_cannot_be_saved() {
     manager
         .history
         .push(schedule(3, RecordingScheduleState::Finished, hashset![]));
-    manager.save_schedules().unwrap();
-    let saved = std::fs::read(make_schedules_path(&config).unwrap()).unwrap();
+    manager.save_schedules().await.unwrap();
+    let saved = dump_database(&config);
 
     let system = System::new();
     {
@@ -151,7 +151,7 @@ async fn test_requests_fail_if_schedules_cannot_be_saved() {
         let new_schedule = || schedule(4, RecordingScheduleState::Scheduled, hashset![]);
         let program_id = ProgramId::from((0, 1, 1));
 
-        let blocker = break_schedules_file(&config);
+        break_database(&config);
 
         let result = manager
             .call(AddRecordingSchedule {
@@ -185,12 +185,9 @@ async fn test_requests_fail_if_schedules_cannot_be_saved() {
         assert_eq!(schedules.len(), 2);
         let history = manager.call(QueryRecordingHistory).await.unwrap();
         assert_eq!(history.len(), 1);
-        assert_eq!(
-            std::fs::read(make_schedules_path(&config).unwrap()).unwrap(),
-            saved
-        );
+        assert_eq!(dump_database(&config), saved);
 
-        std::fs::remove_dir(blocker).unwrap();
+        repair_database(&config);
 
         // The same requests succeed.
         let result = manager
@@ -205,7 +202,7 @@ async fn test_requests_fail_if_schedules_cannot_be_saved() {
         assert_matches!(result, Ok(Ok(())));
 
         let mut manager = recording_manager!(config.clone());
-        manager.load_schedules();
+        manager.load_schedules().await;
         assert_eq!(manager.schedules.len(), 2);
         assert!(manager.schedules.contains_key(&(0, 1, 2).into()));
         assert!(manager.schedules.contains_key(&(0, 1, 4).into()));
@@ -229,18 +226,12 @@ async fn test_retry_to_save_schedules() {
             recording_options!("1.m2ts", 0)
         ))
         .unwrap();
-    manager.save_schedules().unwrap();
-    let saved_state = || {
-        let mut manager = recording_manager!(config.clone());
-        manager.load_schedules();
-        manager.schedules[&(0, 1, 1).into()].state
-    };
-
+    manager.save_schedules().await.unwrap();
     let system = System::new();
     {
         let manager = system.spawn_actor(recording_manager!(config.clone())).await;
 
-        let blocker = break_schedules_file(&config);
+        break_database(&config);
         manager
             .emit(TunerAvailable {
                 index: 0,
@@ -249,24 +240,240 @@ async fn test_retry_to_save_schedules() {
             .await;
         let schedules = manager.call(QueryRecordingSchedules).await.unwrap();
         assert_eq!(schedules[0].state, RecordingScheduleState::Scheduled);
-        assert_eq!(saved_state(), RecordingScheduleState::Waiting);
+        assert_eq!(saved_state(&config).await, RecordingScheduleState::Waiting);
 
-        std::fs::remove_dir(blocker).unwrap();
+        repair_database(&config);
         tokio::time::sleep(std::time::Duration::from_secs(SAVE_RETRY_SECS + 1)).await;
         // Wait for the retry to be handled.
         manager.call(QueryRecordingSchedules).await.unwrap();
-        assert_eq!(saved_state(), RecordingScheduleState::Scheduled);
+        assert_eq!(
+            saved_state(&config).await,
+            RecordingScheduleState::Scheduled
+        );
     }
 }
 
-/// Makes saving of schedules fail until the returned directory is removed.
-fn break_schedules_file(config: &Config) -> std::path::PathBuf {
-    // The file is replaced with `<path>.new`, which cannot be created over a directory.
-    let path = make_schedules_path(config)
+async fn saved_state(config: &Arc<Config>) -> RecordingScheduleState {
+    let mut manager = recording_manager!(config.clone());
+    manager.load_schedules().await;
+    manager.schedules[&(0, 1, 1).into()].state
+}
+
+const WRITES: [(&str, &str); 6] = [
+    ("schedules", "INSERT"),
+    ("schedules", "UPDATE"),
+    ("schedules", "DELETE"),
+    ("history", "INSERT"),
+    ("history", "UPDATE"),
+    ("history", "DELETE"),
+];
+
+fn connect_database(config: &Config) -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open(make_database_path(config).unwrap()).unwrap();
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    conn
+}
+
+/// Runs `action` whenever a row of schedules or history is written, until
+/// `repair_database()` is called.
+fn add_triggers(config: &Config, action: &str) {
+    let conn = connect_database(config);
+    for (table, operation) in WRITES {
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER test_{table}_{operation} BEFORE {operation} ON {table} \
+             BEGIN {action}; END"
+        ))
+        .unwrap();
+    }
+}
+
+/// Makes saving of schedules fail until `repair_database()` is called.
+fn break_database(config: &Config) {
+    add_triggers(config, "SELECT RAISE(ABORT, 'broken')");
+}
+
+fn repair_database(config: &Config) {
+    let conn = connect_database(config);
+    for (table, operation) in WRITES {
+        conn.execute_batch(&format!("DROP TRIGGER test_{table}_{operation}"))
+            .unwrap();
+    }
+}
+
+fn dump_database(config: &Config) -> Vec<String> {
+    connect_database(config)
+        .prepare("SELECT data FROM schedules UNION ALL SELECT data FROM history ORDER BY data")
         .unwrap()
-        .with_extension("json.new");
-    std::fs::create_dir(&path).unwrap();
-    path
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+#[test(tokio::test)]
+async fn test_schedules_and_history_are_restored_after_restart() {
+    let now = Jst::now();
+
+    let temp_dir = TempDir::new().unwrap();
+    let config = config_for_test(temp_dir.path());
+    let schedule = |eid: u16, state| {
+        recording_schedule!(
+            state,
+            program!((0, 1, eid), now + Duration::try_hours(1).unwrap(), "1h"),
+            service!((0, 1), "sv", channel_gr!("ch", "ch")),
+            recording_options!(format!("{eid}.m2ts"), 1),
+            hashset!["a".to_string(), "b".to_string()]
+        )
+    };
+
+    let mut manager = recording_manager!(config.clone());
+    for (eid, state) in [
+        (1, RecordingScheduleState::Scheduled),
+        (2, RecordingScheduleState::Tracking),
+        (3, RecordingScheduleState::Waiting),
+        (4, RecordingScheduleState::Rescheduling),
+        (5, RecordingScheduleState::Recording),
+    ] {
+        manager.add_schedule(schedule(eid, state)).unwrap();
+    }
+    // A program can appear more than once in the history.
+    let mut failed = schedule(6, RecordingScheduleState::Failed);
+    failed.failure_reason = Some(RecordingFailureReason::ScheduleExpired);
+    manager.history.push(failed);
+    manager
+        .history
+        .push(schedule(6, RecordingScheduleState::Finished));
+    manager.save_schedules().await.unwrap();
+
+    let json = |schedule: &RecordingSchedule| serde_json::to_value(schedule).unwrap();
+    let mut restored = recording_manager!(config.clone());
+    restored.load_schedules().await;
+    assert_eq!(restored.schedules.len(), 5);
+    for (program_id, schedule) in manager.schedules.iter() {
+        let restored = &restored.schedules[program_id];
+        assert_eq!(restored.state, schedule.state);
+        assert_eq!(restored.tags, schedule.tags);
+        assert_eq!(restored.options.priority, schedule.options.priority);
+    }
+    assert_eq!(
+        restored.history.iter().map(|s| s.state).collect_vec(),
+        [
+            RecordingScheduleState::Failed,
+            RecordingScheduleState::Finished,
+        ]
+    );
+    // Only the order of the tags may differ.
+    assert_eq!(
+        json(&restored.history[0])["failureReason"],
+        json(&manager.history[0])["failureReason"]
+    );
+
+    // Expired history entries are removed from the database too.
+    let max_retain = Duration::try_hours(MAX_HISTORY_RETAIN_HOURS).unwrap();
+    assert!(restored.maintain_history(now + max_retain + Duration::try_hours(2).unwrap()));
+    restored.save_schedules().await.unwrap();
+    let mut restored = recording_manager!(config.clone());
+    restored.load_schedules().await;
+    assert!(restored.history.is_empty());
+    assert_eq!(restored.schedules.len(), 5);
+}
+
+#[test(tokio::test)]
+async fn test_only_changed_rows_are_written() {
+    let now = Jst::now();
+
+    let temp_dir = TempDir::new().unwrap();
+    let config = config_for_test(temp_dir.path());
+    let schedule = |eid: u16| {
+        recording_schedule!(
+            RecordingScheduleState::Scheduled,
+            program!((0, 1, eid), now + Duration::try_hours(1).unwrap(), "1h"),
+            service!((0, 1), "sv", channel_gr!("ch", "ch")),
+            recording_options!(format!("{eid}.m2ts"), 0),
+            hashset!["a".to_string(), "b".to_string()]
+        )
+    };
+
+    let mut manager = recording_manager!(config.clone());
+    for eid in 1..=100 {
+        manager.add_schedule(schedule(eid)).unwrap();
+    }
+    manager.save_schedules().await.unwrap();
+
+    connect_database(&config)
+        .execute_batch("CREATE TABLE writes (id INTEGER PRIMARY KEY)")
+        .unwrap();
+    add_triggers(&config, "INSERT INTO writes (id) VALUES (NULL)");
+    let count_writes = || -> i64 {
+        let conn = connect_database(&config);
+        let count = conn
+            .query_row("SELECT count(*) FROM writes", [], |row| row.get(0))
+            .unwrap();
+        conn.execute("DELETE FROM writes", []).unwrap();
+        count
+    };
+
+    // Nothing has changed.
+    manager.save_schedules().await.unwrap();
+    assert_eq!(count_writes(), 0);
+
+    // Accessed for a change, but not changed.
+    let program_id = ProgramId::from((0, 1, 1));
+    manager.schedules.get_mut(&program_id).unwrap();
+    manager.save_schedules().await.unwrap();
+    // The UPDATE trigger does not fire for a row excluded by the `WHERE` clause, but the INSERT
+    // trigger fires before the conflict is found.
+    assert_eq!(count_writes(), 1);
+
+    manager.schedules.get_mut(&program_id).unwrap().state = RecordingScheduleState::Waiting;
+    manager.save_schedules().await.unwrap();
+    // The INSERT and UPDATE triggers for the same row.
+    assert_eq!(count_writes(), 2);
+
+    manager.schedules.remove(&program_id);
+    manager.save_schedules().await.unwrap();
+    assert_eq!(count_writes(), 1);
+
+    let mut done = schedule(101);
+    done.state = RecordingScheduleState::Finished;
+    manager.history.push(done);
+    manager.save_schedules().await.unwrap();
+    assert_eq!(count_writes(), 1);
+}
+
+#[test(tokio::test)]
+async fn test_requests_fail_if_database_cannot_be_opened() {
+    let now = Jst::now();
+
+    let temp_dir = TempDir::new().unwrap();
+    let config = config_for_test(temp_dir.path());
+    let path = make_database_path(&config).unwrap();
+    std::fs::write(&path, b"this is not a database, but a broken file").unwrap();
+
+    let system = System::new();
+    {
+        let manager = system.spawn_actor(recording_manager!(config.clone())).await;
+        let result = manager
+            .call(AddRecordingSchedule {
+                schedule: recording_schedule!(
+                    RecordingScheduleState::Scheduled,
+                    program!((0, 1, 1), now + Duration::try_hours(1).unwrap(), "1h"),
+                    service!((0, 1), "sv", channel_gr!("ch", "ch")),
+                    recording_options!("1.m2ts", 0)
+                ),
+            })
+            .await;
+        assert_matches!(result, Ok(Err(Error::SaveFailed(_))));
+        let schedules = manager.call(QueryRecordingSchedules).await.unwrap();
+        assert!(schedules.is_empty());
+    }
+
+    // It's left as it is.
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        b"this is not a database, but a broken file"
+    );
 }
 
 #[test]
@@ -1077,7 +1284,7 @@ async fn test_stop_recording() {
                 schedule: recording_schedule!(
                     RecordingScheduleState::Scheduled,
                     program!(program_id, now, "1h"),
-                    service!((0, 1), "sv", channel_gr!("ch", "ch")),
+                    service!((0, 1), "sv", channel_gr!("ch", "live")),
                     recording_options!(content_filename, 0)
                 ),
             })
@@ -1136,7 +1343,7 @@ async fn test_maintain_schedules() {
     assert!(!changed);
     assert_eq!(manager.schedules.len(), 1);
     assert_eq!(manager.history.len(), 0);
-    manager.schedules.clear();
+    manager.schedules.take_all();
 
     // won't be changed
     let states = [
@@ -1357,7 +1564,7 @@ async fn test_remove_record() {
                 schedule: recording_schedule!(
                     RecordingScheduleState::Scheduled,
                     program!(program_id, now, "1h"),
-                    service!((0, 1), "sv", channel_gr!("ch", "ch")),
+                    service!((0, 1), "sv", channel_gr!("ch", "live")),
                     recording_options!(content_filename, 0)
                 ),
             })
@@ -1647,7 +1854,7 @@ async fn test_recording_with_log_filter_info() {
                 schedule: recording_schedule!(
                     RecordingScheduleState::Scheduled,
                     program!(program_id, now, "1h"),
-                    service!((0, 1), "sv", channel_gr!("ch", "ch")),
+                    service!((0, 1), "sv", channel_gr!("ch", "live")),
                     recording_options!(content_filename, 0, "info")
                 ),
             })
@@ -1711,7 +1918,7 @@ async fn test_recording_with_log_filter_off() {
                 schedule: recording_schedule!(
                     RecordingScheduleState::Scheduled,
                     program!(program_id, now, "1h"),
-                    service!((0, 1), "sv", channel_gr!("ch", "ch")),
+                    service!((0, 1), "sv", channel_gr!("ch", "live")),
                     recording_options!(content_filename, 0, "off")
                 ),
             })
@@ -2181,8 +2388,9 @@ async fn test_onair_program_starts_recording(
         service!((0, 1), "sv", channel_gr!("ch", "ch")),
         recording_options!("1.m2ts", 0)
     );
-    let path = make_schedules_path(&config).unwrap();
-    assert!(file_util::save_json(&[schedule], path));
+    let mut manager = recording_manager!(config.clone());
+    manager.add_schedule(schedule).unwrap();
+    manager.save_schedules().await.unwrap();
 
     let notify = Arc::new(Notify::new());
     let notify2 = notify.clone();
