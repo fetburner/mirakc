@@ -2769,6 +2769,10 @@ where
                         .await;
                 }
             }
+            // The record is not broken, it has just been removed.
+            Err(Error::IoError(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                tracing::debug!(?record_path, "Removed while calculating SHA-256");
+            }
             Err(err) => {
                 tracing::error!(?err, ?record_path, "Broken record, skip updating");
                 self.emit_record_broken(msg.record_id, "Broken record")

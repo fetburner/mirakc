@@ -2925,6 +2925,43 @@ fn create_records_without_sha256(config: &Config, num_records: usize) -> Vec<Pat
 }
 
 #[test(tokio::test)]
+async fn test_sha256_of_removed_record_is_ignored() {
+    let temp_dir = TempDir::new().unwrap();
+    let config = config_for_test(temp_dir.path());
+    let records_dir = config.recording.records_dir.clone().unwrap();
+
+    // Only the record which exists but cannot be read is broken.
+    let mut broken = MockRecordBrokenValidator::new();
+    broken
+        .expect_emit()
+        .withf(|msg| msg.record_id.value() == "broken")
+        .times(1)
+        .returning(|_| ());
+
+    let system = System::new();
+    {
+        let manager = system.spawn_actor(recording_manager!(config)).await;
+        manager
+            .call(RegisterEmitter::RecordBroken(Emitter::new(broken)))
+            .await
+            .unwrap();
+        std::fs::write(records_dir.join("broken.record.json"), b"{").unwrap();
+
+        for id in ["removed", "broken"] {
+            manager
+                .emit(ContentSha256Calculated {
+                    record_id: id.to_string().into(),
+                    content_sha256: "sha256".to_string(),
+                })
+                .await;
+        }
+        // Wait for them to be handled.
+        manager.call(QueryRecordingSchedules).await.unwrap();
+    }
+    assert!(!records_dir.join("removed.record.json").exists());
+}
+
+#[test(tokio::test)]
 async fn test_started_calculates_sha256_of_records() {
     let temp_dir = TempDir::new().unwrap();
     let config = config_for_test(temp_dir.path());
