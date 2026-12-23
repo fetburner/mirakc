@@ -76,6 +76,27 @@
 A はこの契約を満たす前提ではない。A の違反は #24 の結果に「契約違反」として記録し、比較の起点に
 する。A' と B は全行を満たすことを合格の条件にする。
 
+## PoC の SQLite の設定と DB の置き場所
+
+SQLite の呼び出しは専用の thread で行う。書き込みは 1 本の接続を持つ thread にまとめ、読み取りは
+別の thread の接続を使う（[#27](https://github.com/fetburner/mirakc/issues/27)）。比較のために、
+次の値を config で変えられる。実際の値は DB を開くときにログに出る。
+
+```yaml
+sqlite:
+  journal-mode: wal      # wal | delete（rollback journal）
+  synchronous: full      # normal | full | extra
+  cache-size: 4194304    # 全接続の page cache の合計（バイト）
+```
+
+「電源断の扱い」の条件を満たさない組み合わせ（`wal` の `normal`、`delete` の `normal` / `full`）
+では警告を出す。
+
+DB はローカルの filesystem に置く。WAL はネットワーク filesystem では使えず
+（[WAL](https://www.sqlite.org/wal.html)）、rollback journal でも NFS などのファイルロックが正しく
+働かないと DB が壊れる（[SQLite Over a Network](https://www.sqlite.org/useovernet.html)）。
+Kubernetes の PVC は、裏側がネットワーク共有（NFS など）のものを使わない。
+
 ## 測定条件
 
 ### 環境

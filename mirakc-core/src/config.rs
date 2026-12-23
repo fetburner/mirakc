@@ -146,6 +146,9 @@ pub struct Config {
     pub onair_program_trackers: IndexMap<String, OnairProgramTrackerConfig>,
     #[serde(default)]
     pub resource: ResourceConfig,
+    /// For the evaluation of SQLite.  Nothing is stored in SQLite yet.
+    #[serde(default)]
+    pub sqlite: SqliteConfig,
 }
 
 impl Config {
@@ -1025,6 +1028,43 @@ impl RecordingConfig {
             );
         }
     }
+}
+
+/// Settings of an SQLite database, see docs/sqlite-evaluation.md.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default, rename_all = "kebab-case")]
+#[serde(deny_unknown_fields)]
+pub struct SqliteConfig {
+    pub journal_mode: SqliteJournalMode,
+    pub synchronous: SqliteSynchronous,
+    /// The total size of the page caches of all the connections in bytes.
+    pub cache_size: u64,
+}
+
+impl Default for SqliteConfig {
+    fn default() -> Self {
+        SqliteConfig {
+            journal_mode: SqliteJournalMode::Wal,
+            synchronous: SqliteSynchronous::Full,
+            cache_size: 4 * 1024 * 1024,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum SqliteJournalMode {
+    Wal,
+    /// The rollback journal.
+    Delete,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum SqliteSynchronous {
+    Normal,
+    Full,
+    Extra,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -3143,6 +3183,38 @@ mod tests {
     define_test_job_config! {ScanServicesJobConfig, scan_services}
     define_test_job_config! {SyncClocksJobConfig, sync_clocks}
     define_test_job_config! {UpdateSchedulesJobConfig, update_schedules}
+
+    #[test]
+    fn test_sqlite_config() {
+        assert_eq!(
+            serde_norway::from_str::<SqliteConfig>("{}").unwrap(),
+            Default::default()
+        );
+
+        assert_eq!(
+            serde_norway::from_str::<Config>(
+                r#"
+                sqlite:
+                  journal-mode: delete
+                  synchronous: extra
+                  cache-size: 8388608
+            "#
+            )
+            .unwrap()
+            .sqlite,
+            SqliteConfig {
+                journal_mode: SqliteJournalMode::Delete,
+                synchronous: SqliteSynchronous::Extra,
+                cache_size: 8 * 1024 * 1024,
+            }
+        );
+
+        let result = serde_norway::from_str::<SqliteConfig>("synchronous: off");
+        assert!(result.is_err());
+
+        let result = serde_norway::from_str::<SqliteConfig>("unknown: property");
+        assert!(result.is_err());
+    }
 
     #[test]
     fn test_recording_config() {
