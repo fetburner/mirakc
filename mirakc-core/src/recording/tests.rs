@@ -342,6 +342,129 @@ fn break_schedules_file(config: &Config) -> std::path::PathBuf {
     path
 }
 
+#[test(tokio::test)]
+async fn test_recover_interrupted_recordings() {
+    let now = Jst::now();
+    let start_time = now - Duration::try_minutes(10).unwrap();
+
+    let temp_dir = TempDir::new().unwrap();
+    let config = config_for_test(temp_dir.path());
+    let records_dir = config.recording.records_dir.clone().unwrap();
+    let basedir = config.recording.basedir.clone().unwrap();
+
+    // What the previous process left.  Program 1 was being recorded.  The recording of program 2
+    // had finished and that of program 3 had needed rescheduling, but the schedules had not been
+    // saved.  Program 4 has no record.
+    let mut manager = recording_manager!(config.clone());
+    for eid in 1..=4 {
+        manager
+            .add_schedule(recording_schedule!(
+                RecordingScheduleState::Recording,
+                program!((0, 1, eid), start_time, "1h"),
+                service!((0, 1), "sv", channel_gr!("ch", "ch")),
+                recording_options!(format!("{eid}.m2ts"), 0)
+            ))
+            .unwrap();
+    }
+    manager.save_schedules().unwrap();
+
+    let record = |eid: u16, id: &str, status, start_time| {
+        let mut record = record!(id, status, start_time, Option::<DateTime<Jst>>::None);
+        record.program = program!((0, 1, eid), start_time, "1h");
+        assert!(file_util::save_json(
+            &record,
+            records_dir.join(format!("{id}.record.json"))
+        ));
+    };
+    record(1, "1", RecordingStatus::Recording, start_time);
+    std::fs::write(basedir.join("1.m2ts"), b"0123456789").unwrap();
+    // Only the latest record of a program tells what happened to its schedule.
+    let earlier = start_time - Duration::try_hours(1).unwrap();
+    record(2, "2-earlier", RecordingStatus::Recording, earlier);
+    record(2, "2", RecordingStatus::Finished, start_time);
+    let status = RecordingStatus::Failed {
+        reason: RecordingFailureReason::NeedRescheduling,
+    };
+    record(3, "3", status, start_time);
+
+    let system = System::new();
+    {
+        let manager = system.spawn_actor(recording_manager!(config.clone())).await;
+
+        let schedules = manager.call(QueryRecordingSchedules).await.unwrap();
+        assert_eq!(schedules.len(), 1);
+        assert_eq!(schedules[0].program.id, (0, 1, 3).into());
+        assert_eq!(schedules[0].state, RecordingScheduleState::Rescheduling);
+
+        let history = manager.call(QueryRecordingHistory).await.unwrap();
+        let state_of = |eid: u16| {
+            let program_id = ProgramId::from((0, 1, eid));
+            let schedule = history.iter().find(|s| s.program.id == program_id);
+            let schedule = schedule.unwrap();
+            (schedule.state, schedule.failure_reason.clone())
+        };
+        assert_matches!(
+            state_of(1),
+            (
+                RecordingScheduleState::Failed,
+                Some(RecordingFailureReason::Interrupted)
+            )
+        );
+        assert_matches!(state_of(2), (RecordingScheduleState::Finished, None));
+        assert_matches!(
+            state_of(4),
+            (
+                RecordingScheduleState::Failed,
+                Some(RecordingFailureReason::Interrupted)
+            )
+        );
+    }
+
+    let saved_record = |id: &str| {
+        let path = records_dir.join(format!("{id}.record.json"));
+        serde_json::from_slice::<Record>(&std::fs::read(path).unwrap()).unwrap()
+    };
+    for id in ["1", "2-earlier"] {
+        assert_matches!(
+            saved_record(id).recording_status,
+            RecordingStatus::Failed {
+                reason: RecordingFailureReason::Interrupted
+            }
+        );
+    }
+    assert!(saved_record("1").recording_end_time.is_some());
+    assert!(saved_record("1").recording_duration.is_some());
+    // No content file.
+    assert!(saved_record("2-earlier").recording_end_time.is_none());
+    assert_matches!(
+        saved_record("2").recording_status,
+        RecordingStatus::Finished
+    );
+
+    // The schedules have been saved.
+    let mut manager = recording_manager!(config.clone());
+    manager.load_schedules();
+    assert_eq!(manager.schedules.len(), 1);
+    assert_eq!(manager.history.len(), 3);
+}
+
+// A record is left as `recording` if it cannot be saved.
+#[test(tokio::test)]
+async fn test_remove_recording_record_without_recorder() {
+    let temp_dir = TempDir::new().unwrap();
+    let config = config_for_test(temp_dir.path());
+    let records_dir = config.recording.records_dir.clone().unwrap();
+
+    let manager = recording_manager!(config);
+    let record = record!(recording: "1");
+    let path = records_dir.join("1.record.json");
+    assert!(file_util::save_json(&record, &path));
+
+    let result = manager.remove_record(&record.id, false).await;
+    assert_matches!(result, Ok((true, false)));
+    assert!(!path.exists());
+}
+
 #[test]
 fn test_rebuild_queue() {
     let now = Jst::now();
