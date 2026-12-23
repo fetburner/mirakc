@@ -26,6 +26,22 @@ where
     save_data(&buf, path)
 }
 
+/// Replaces the file at `path` with `data`.
+///
+/// `true` is returned only when the new file is expected to survive a power failure.  The file is
+/// written to `<path>.new`, synced, renamed to `path`, and then the parent directory is synced
+/// because syncing a file doesn't sync its directory entry.
+///
+/// On `false`:
+///
+/// * Before the rename, the old file is left as it is.  `<path>.new` may be left behind, which is
+///   overwritten by the next saving.
+/// * If only the directory cannot be synced, the file has already been replaced, but it may be
+///   reverted by a power failure.  A caller which has to keep the old data needs to save it again.
+///   This includes filesystems which don't support syncing a directory.
+///
+/// `<path>.new` is shared, so the same `path` must not be saved concurrently.  Each path is saved
+/// by a single actor.
 pub fn save_data<P>(data: &[u8], path: P) -> bool
 where
     P: AsRef<Path>,
@@ -79,7 +95,48 @@ where
         }
     }
 
+    match sync_parent_dir(path.as_ref()) {
+        Ok(_) => {
+            tracing::debug!(?path, "Sync the parent directory to disk");
+        }
+        Err(err) => {
+            tracing::error!(%err, ?path, "Failed to sync the parent directory to disk");
+            return false;
+        }
+    }
+
     true
+}
+
+fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if test_hooks::fails_to_sync_dir() {
+        return Err(std::io::Error::other("injected"));
+    }
+
+    let dir = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    std::fs::File::open(dir)?.sync_all()
+}
+
+/// Injects failures into saving on the current thread.
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::cell::Cell;
+
+    thread_local! {
+        static FAILS_TO_SYNC_DIR: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(crate) fn fail_to_sync_dir(fail: bool) {
+        FAILS_TO_SYNC_DIR.set(fail);
+    }
+
+    pub(super) fn fails_to_sync_dir() -> bool {
+        FAILS_TO_SYNC_DIR.get()
+    }
 }
 
 fn append_extension<P, S>(path: P, ext: S) -> PathBuf
@@ -147,9 +204,47 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
+    fn test_save_data_keeps_old_file_if_new_one_cannot_be_written() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("test");
+        assert!(save_data(b"foo", &path));
+        std::fs::create_dir(append_extension(&path, "new")).unwrap();
+
+        assert!(!save_data(b"bar", &path));
+        assert_matches!(std::fs::read(&path), Ok(data) => assert_eq!(data, b"foo"));
+    }
+
+    #[test]
     fn test_save_data_rename_fails() {
-        // TODO: need allowing write, but preventing rename
+        let temp_dir = TempDir::new().unwrap();
+        // A file cannot be renamed to a directory.
+        let path = temp_dir.path().join("test");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("child"), b"foo").unwrap();
+
+        assert!(!save_data(b"bar", &path));
+        assert_matches!(std::fs::read(path.join("child")), Ok(data) => assert_eq!(data, b"foo"));
+        // Left behind, and overwritten by the next saving.
+        assert!(append_extension(&path, "new").is_file());
+        std::fs::remove_dir_all(&path).unwrap();
+        assert!(save_data(b"baz", &path));
+        assert_matches!(std::fs::read(&path), Ok(data) => assert_eq!(data, b"baz"));
+        assert!(!append_extension(&path, "new").exists());
+    }
+
+    #[test]
+    fn test_save_data_dir_sync_fails() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("test");
+        assert!(save_data(b"foo", &path));
+
+        test_hooks::fail_to_sync_dir(true);
+        let ok = save_data(b"bar", &path);
+        test_hooks::fail_to_sync_dir(false);
+
+        // It has already been replaced, but it's not reported as saved.
+        assert!(!ok);
+        assert_matches!(std::fs::read(&path), Ok(data) => assert_eq!(data, b"bar"));
     }
 
     #[test]
