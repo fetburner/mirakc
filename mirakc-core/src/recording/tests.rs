@@ -455,7 +455,7 @@ async fn test_remove_recording_record_without_recorder() {
     let config = config_for_test(temp_dir.path());
     let records_dir = config.recording.records_dir.clone().unwrap();
 
-    let manager = recording_manager!(config);
+    let mut manager = recording_manager!(config);
     let record = record!(recording: "1");
     let path = records_dir.join("1.record.json");
     assert!(file_util::save_json(&record, &path));
@@ -463,6 +463,228 @@ async fn test_remove_recording_record_without_recorder() {
     let result = manager.remove_record(&record.id, false).await;
     assert_matches!(result, Ok((true, false)));
     assert!(!path.exists());
+}
+
+type TestManager = RecordingManager<TunerManagerStub, EpgStub, OnairProgramManagerStub>;
+
+// Events sent by the manager, in order.
+async fn observe_events(
+    manager: &Address<TestManager>,
+) -> tokio::sync::mpsc::UnboundedReceiver<String> {
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let observe = || {
+        let sender = sender.clone();
+        move |event: String| sender.send(event).unwrap_or(())
+    };
+
+    let mut started = MockRecordingStartedValidator::new();
+    let send = observe();
+    started
+        .expect_emit()
+        .returning(move |_| send("started".to_string()));
+    let mut stopped = MockRecordingStoppedValidator::new();
+    let send = observe();
+    stopped
+        .expect_emit()
+        .returning(move |_| send("stopped".to_string()));
+    let mut failed = MockRecordingFailedValidator::new();
+    let send = observe();
+    failed.expect_emit().returning(move |msg| {
+        let reason = serde_json::to_value(&msg.reason).unwrap();
+        send(format!("failed {}", reason["type"].as_str().unwrap()))
+    });
+    let mut saved = MockRecordSavedValidator::new();
+    let send = observe();
+    saved.expect_emit().returning(move |msg| {
+        let status = match msg.recording_status {
+            RecordingStatus::Recording => "recording",
+            RecordingStatus::Finished => "finished",
+            RecordingStatus::Canceled => "canceled",
+            RecordingStatus::Failed { .. } => "failed",
+        };
+        send(format!("record-saved {status}"))
+    });
+    let mut broken = MockRecordBrokenValidator::new();
+    let send = observe();
+    broken
+        .expect_emit()
+        .returning(move |_| send("record-broken".to_string()));
+
+    for msg in [
+        RegisterEmitter::RecordingStarted(Emitter::new(started)),
+        RegisterEmitter::RecordingStopped(Emitter::new(stopped)),
+        RegisterEmitter::RecordingFailed(Emitter::new(failed)),
+        RegisterEmitter::RecordSaved(Emitter::new(saved)),
+        RegisterEmitter::RecordBroken(Emitter::new(broken)),
+    ] {
+        manager.call(msg).await.unwrap();
+    }
+
+    receiver
+}
+
+// A recording of this schedule lasts until it's stopped.
+fn live_schedule(program_id: ProgramId) -> RecordingSchedule {
+    recording_schedule!(
+        RecordingScheduleState::Scheduled,
+        program!(program_id, Jst::now(), "1h"),
+        service!((0, 1), "sv", channel_gr!("ch", "live")),
+        recording_options!("1.m2ts", 0)
+    )
+}
+
+#[test(tokio::test(start_paused = true))]
+async fn test_events_are_sent_after_stopped_recording_is_saved() {
+    let temp_dir = TempDir::new().unwrap();
+    let config = config_for_test(temp_dir.path());
+    let records_dir = config.recording.records_dir.clone().unwrap();
+    let program_id = ProgramId::from((0, 1, 1));
+
+    let system = System::new();
+    {
+        let manager = system.spawn_actor(recording_manager!(config.clone())).await;
+        let mut events = observe_events(&manager).await;
+
+        let schedule = live_schedule(program_id);
+        let result = manager.call(StartRecording { schedule }).await;
+        assert_matches!(result, Ok(Ok(())));
+        assert_eq!(events.recv().await.unwrap(), "record-saved recording");
+        assert_eq!(events.recv().await.unwrap(), "started");
+
+        let record_path = glob_records(&records_dir).next().unwrap();
+        let blocker = record_path.with_extension("json.new");
+        std::fs::create_dir(&blocker).unwrap();
+
+        let result = manager.call(StopRecording { program_id }).await;
+        assert_matches!(result, Ok(Ok(())));
+        assert_eq!(events.recv().await.unwrap(), "record-broken");
+
+        // The schedule stays in the `recording` state, like the record.
+        let schedules = manager.call(QueryRecordingSchedules).await.unwrap();
+        assert_eq!(schedules[0].state, RecordingScheduleState::Recording);
+        let history = manager.call(QueryRecordingHistory).await.unwrap();
+        assert!(history.is_empty());
+        assert!(events.try_recv().is_err());
+
+        std::fs::remove_dir(&blocker).unwrap();
+        assert_eq!(events.recv().await.unwrap(), "record-saved finished");
+        assert_eq!(events.recv().await.unwrap(), "stopped");
+
+        let schedules = manager.call(QueryRecordingSchedules).await.unwrap();
+        assert!(schedules.is_empty());
+        let history = manager.call(QueryRecordingHistory).await.unwrap();
+        assert_eq!(history[0].state, RecordingScheduleState::Finished);
+    }
+}
+
+#[test(tokio::test(start_paused = true))]
+async fn test_scheduled_recording_continues_if_record_cannot_be_saved() {
+    let temp_dir = TempDir::new().unwrap();
+    let config = config_for_test(temp_dir.path());
+    let records_dir = config.recording.records_dir.clone().unwrap();
+    std::fs::remove_dir(&records_dir).unwrap();
+    let program_id = ProgramId::from((0, 1, 1));
+
+    let system = System::new();
+    {
+        let manager = system.spawn_actor(recording_manager!(config.clone())).await;
+        let mut events = observe_events(&manager).await;
+
+        let schedule = live_schedule(program_id);
+        let result = manager.call(AddRecordingSchedule { schedule }).await;
+        assert_matches!(result, Ok(Ok(_)));
+        assert_eq!(events.recv().await.unwrap(), "record-broken");
+        let recorders = manager.call(QueryRecordingRecorders).await.unwrap();
+        assert_eq!(recorders.len(), 1);
+        assert!(events.try_recv().is_err());
+
+        std::fs::create_dir(&records_dir).unwrap();
+        assert_eq!(events.recv().await.unwrap(), "record-saved recording");
+        assert_eq!(events.recv().await.unwrap(), "started");
+
+        let result = manager.call(StopRecording { program_id }).await;
+        assert_matches!(result, Ok(Ok(())));
+        assert_eq!(events.recv().await.unwrap(), "record-saved finished");
+        assert_eq!(events.recv().await.unwrap(), "stopped");
+    }
+}
+
+#[test(tokio::test(start_paused = true))]
+async fn test_manual_start_fails_if_record_cannot_be_saved() {
+    let temp_dir = TempDir::new().unwrap();
+    let config = config_for_test(temp_dir.path());
+    std::fs::remove_dir(config.recording.records_dir.as_ref().unwrap()).unwrap();
+    let program_id = ProgramId::from((0, 1, 1));
+
+    let system = System::new();
+    {
+        let manager = system.spawn_actor(recording_manager!(config.clone())).await;
+        let mut events = observe_events(&manager).await;
+
+        let schedule = live_schedule(program_id);
+        let result = manager.call(StartRecording { schedule }).await;
+        assert_matches!(result, Ok(Err(Error::SaveFailed(_))));
+
+        // The recorder is removed when its pipeline stops.
+        while !manager
+            .call(QueryRecordingRecorders)
+            .await
+            .unwrap()
+            .is_empty()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let schedules = manager.call(QueryRecordingSchedules).await.unwrap();
+        assert!(schedules.is_empty());
+        let history = manager.call(QueryRecordingHistory).await.unwrap();
+        assert!(history.is_empty());
+        assert_eq!(events.recv().await.unwrap(), "record-broken");
+        assert!(events.try_recv().is_err());
+    }
+
+    let mut manager = recording_manager!(config.clone());
+    manager.load_schedules();
+    assert!(manager.schedules.is_empty());
+    assert!(manager.history.is_empty());
+}
+
+#[test(tokio::test(start_paused = true))]
+async fn test_io_error_fails_recording() {
+    let temp_dir = TempDir::new().unwrap();
+    let config = config_for_test(temp_dir.path());
+    let program_id = ProgramId::from((0, 1, 1));
+
+    let system = System::new();
+    {
+        let manager = system.spawn_actor(recording_manager!(config.clone())).await;
+        let mut events = observe_events(&manager).await;
+
+        let schedule = live_schedule(program_id);
+        let result = manager.call(StartRecording { schedule }).await;
+        assert_matches!(result, Ok(Ok(())));
+        assert_eq!(events.recv().await.unwrap(), "record-saved recording");
+        assert_eq!(events.recv().await.unwrap(), "started");
+
+        let reason = RecordingFailureReason::IoError {
+            message: "broken".to_string(),
+            os_error: None,
+        };
+        manager.emit(RecordingFailed { program_id, reason }).await;
+        manager.call(QueryRecordingSchedules).await.unwrap();
+        assert!(events.try_recv().is_err());
+
+        let result = manager.call(StopRecording { program_id }).await;
+        assert_matches!(result, Ok(Ok(())));
+        assert_eq!(events.recv().await.unwrap(), "failed io-error");
+        assert_eq!(events.recv().await.unwrap(), "record-saved failed");
+        assert_eq!(events.recv().await.unwrap(), "stopped");
+
+        let history = manager.call(QueryRecordingHistory).await.unwrap();
+        assert_matches!(
+            history[0].failure_reason,
+            Some(RecordingFailureReason::IoError { .. })
+        );
+    }
 }
 
 #[test]
@@ -1329,6 +1551,7 @@ async fn test_maintain_schedules() {
     let result = manager.add_schedule(schedule);
     assert_matches!(result, Ok(()));
     let changed = manager.maintain_schedules(now + max_delay).await;
+    manager.emit_pending_events().await;
     assert!(!changed);
     assert_eq!(manager.schedules.len(), 1);
     assert_eq!(manager.history.len(), 0);
@@ -1358,6 +1581,7 @@ async fn test_maintain_schedules() {
         let changed = manager
             .maintain_schedules(now + Duration::try_hours(1).unwrap())
             .await;
+        manager.emit_pending_events().await;
         assert!(!changed);
         assert_eq!(manager.schedules.len(), 1);
         assert_matches!(manager.schedules.get(&program_id), Some(schedule) => {
@@ -1400,6 +1624,7 @@ async fn test_maintain_schedules() {
         let changed = manager
             .maintain_schedules(now + Duration::try_hours(1).unwrap())
             .await;
+        manager.emit_pending_events().await;
         assert!(changed);
         if state == RecordingScheduleState::Waiting {
             assert_eq!(manager.schedules.len(), 0);
@@ -1445,6 +1670,7 @@ async fn test_maintain_schedules() {
         let result = manager.add_schedule(schedule);
         assert_matches!(result, Ok(()));
         let changed = manager.maintain_schedules(now + max_delay).await;
+        manager.emit_pending_events().await;
         assert!(changed);
         assert_eq!(manager.schedules.len(), 0);
         assert_eq!(manager.history.len(), 1);
@@ -1968,6 +2194,7 @@ async fn test_handle_recording_stopped() {
     manager.recorders.insert((0, 1, 1).into(), recorder);
 
     let changed = manager.handle_recording_stopped((0, 1, 1).into()).await;
+    manager.emit_pending_events().await;
     assert!(changed);
     assert!(!manager.recorders.contains_key(&(0, 1, 1).into()));
     // The schedule has been moved from `schedules` to `history`.
@@ -2014,6 +2241,7 @@ async fn test_handle_recording_stopped_retry() {
     manager.recorders.insert((0, 1, 1).into(), recorder);
 
     let changed = manager.handle_recording_stopped((0, 1, 1).into()).await;
+    manager.emit_pending_events().await;
     assert!(changed);
     assert!(!manager.recorders.contains_key(&(0, 1, 1).into()));
     assert_matches!(manager.schedules.get(&(0, 1, 1).into()), Some(schedule) => {
@@ -2061,6 +2289,7 @@ async fn test_handle_recording_stopped_pipeline_error() {
     manager.recorders.insert((0, 1, 1).into(), recorder);
 
     let changed = manager.handle_recording_stopped((0, 1, 1).into()).await;
+    manager.emit_pending_events().await;
     assert!(changed);
     assert!(!manager.recorders.contains_key(&(0, 1, 1).into()));
     // The schedule has been moved from `schedules` to `history`.
@@ -2109,18 +2338,21 @@ async fn test_update_schedules_by_epg_services() {
         (0, 2).into() => service!((0, 2), "sv", channel_gr!("ch", "ch")),
     };
     manager.update_schedules_by_epg_services(&services).await;
+    manager.emit_pending_events().await;
     assert_eq!(manager.schedules.len(), 2);
 
     let services = indexmap! {
         (0, 1).into() => service!((0, 1), "test", channel_gr!("gr", "1")),
     };
     let changed = manager.update_schedules_by_epg_services(&services).await;
+    manager.emit_pending_events().await;
     assert!(changed);
     assert_eq!(manager.schedules.len(), 1);
     assert!(manager.schedules.contains_key(&(0, 1, 1).into()));
     assert!(!manager.schedules.contains_key(&(0, 2, 1).into()));
 
     let changed = manager.update_schedules_by_epg_services(&services).await;
+    manager.emit_pending_events().await;
     assert!(!changed);
 }
 
@@ -2151,6 +2383,7 @@ async fn test_update_schedules_by_epg_services_not_listed_yet() {
     let changed = manager
         .update_schedules_by_epg_services(&Default::default())
         .await;
+    manager.emit_pending_events().await;
     assert!(!changed);
     assert_eq!(manager.schedules.len(), 2);
 
@@ -2159,6 +2392,7 @@ async fn test_update_schedules_by_epg_services_not_listed_yet() {
         (0, 1).into() => service!((0, 1), "sv", channel_gr!("ch", "ch")),
     };
     let changed = manager.update_schedules_by_epg_services(&services).await;
+    manager.emit_pending_events().await;
     assert!(!changed);
     assert_eq!(manager.schedules.len(), 2);
 }
@@ -2217,6 +2451,7 @@ async fn test_update_schedules_by_epg_programs() {
     let changed = manager
         .update_schedules_by_epg_programs(now, (0, 1).into())
         .await;
+    manager.emit_pending_events().await;
     assert!(changed);
     assert_eq!(manager.schedules.len(), 1);
     assert!(manager.schedules.contains_key(&(0, 1, 1).into()));
@@ -2225,6 +2460,7 @@ async fn test_update_schedules_by_epg_programs() {
     let changed = manager
         .update_schedules_by_epg_programs(now, (0, 0).into())
         .await;
+    manager.emit_pending_events().await;
     assert!(!changed);
 }
 
@@ -2267,6 +2503,7 @@ async fn test_update_schedules_by_epg_programs_rescheduled() {
     let changed = manager
         .update_schedules_by_epg_programs(now, (0, 1).into())
         .await;
+    manager.emit_pending_events().await;
     assert!(changed);
     assert_eq!(manager.schedules.len(), 1);
     assert_matches!(manager.schedules.get(&(0, 1, 1).into()), Some(schedule) => {
@@ -2316,6 +2553,7 @@ async fn test_update_schedules_by_epg_programs_back_to_queue() {
     let changed = manager
         .update_schedules_by_epg_programs(now, (0, 1).into())
         .await;
+    manager.emit_pending_events().await;
     assert!(changed);
     assert_eq!(
         manager.schedules[&(0, 1, 1).into()].state,

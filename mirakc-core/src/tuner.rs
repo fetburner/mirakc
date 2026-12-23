@@ -1892,6 +1892,8 @@ pub(crate) mod stub {
     #[derive(Clone, Default)]
     pub(crate) struct TunerManagerStub {
         expected_priority: Option<TunerUserPriority>,
+        // Keeps the streams of the "live" channel open until `StopStreaming` is fired.
+        live_streams: Arc<std::sync::Mutex<Vec<tokio::sync::mpsc::Sender<Bytes>>>>,
     }
 
     impl TunerManagerStub {
@@ -1900,6 +1902,7 @@ pub(crate) mod stub {
                 expected_priority: test_config
                     .get("tuner_user_priority")
                     .map(|json| serde_json::from_str(json).unwrap()),
+                live_streams: Default::default(),
             }
         }
     }
@@ -1942,9 +1945,12 @@ pub(crate) mod stub {
             if let Some(expected_priority) = self.expected_priority {
                 assert_eq!(msg.user.priority, expected_priority);
             }
-            if msg.channel.channel == "ch" {
+            if msg.channel.channel == "ch" || msg.channel.channel == "live" {
                 let (tx, stream) = BroadcasterStream::new_for_test();
                 let _ = tx.try_send(Bytes::from("0123456789"));
+                if msg.channel.channel == "live" {
+                    self.live_streams.lock().unwrap().push(tx);
+                }
                 Ok(Ok(MpegTsStream::new(
                     TunerSubscriptionId::default(),
                     stream,
@@ -1961,5 +1967,15 @@ pub(crate) mod stub {
         }
     }
 
-    stub_impl_fire! {TunerManagerStub, StopStreaming}
+    impl actlet::Fire<StopStreaming> for TunerManagerStub {
+        fn fire(&self, _msg: StopStreaming) {
+            self.live_streams.lock().unwrap().clear();
+        }
+    }
+
+    impl actlet::TriggerFactory<StopStreaming> for TunerManagerStub {
+        fn trigger(&self, msg: StopStreaming) -> actlet::Trigger<StopStreaming> {
+            actlet::Trigger::new(self.clone(), msg)
+        }
+    }
 }
