@@ -108,7 +108,7 @@ where
     true
 }
 
-fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+pub fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
     #[cfg(test)]
     if test_hooks::fails_to_sync_dir() {
         return Err(std::io::Error::other("injected"));
