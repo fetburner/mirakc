@@ -2079,6 +2079,135 @@ async fn test_update_schedules_by_epg_programs_rescheduled() {
 }
 
 #[test(tokio::test)]
+async fn test_update_schedules_by_epg_programs_back_to_queue() {
+    let now = Jst::now();
+    let future = now + Duration::try_hours(1).unwrap();
+    let past = now - Duration::try_minutes(1).unwrap();
+
+    let temp_dir = TempDir::new().unwrap();
+    let config = config_for_test(temp_dir.path());
+
+    let mut epg = MockEpg::new();
+    epg.expect_call().returning(move |_| {
+        Ok(Arc::new(indexmap! {
+            1.into() => program!((0, 1, 1), future, "1h"),
+            2.into() => program!((0, 1, 2), past, "1h"),
+        }))
+    });
+
+    let mut manager = recording_manager!(
+        config,
+        TunerManagerStub::default(),
+        epg,
+        OnairProgramManagerStub
+    );
+
+    // The start times don't change.
+    let mut mock = MockRecordingRescheduledValidator::new();
+    mock.expect_emit().never();
+    manager.recording_rescheduled.register(Emitter::new(mock));
+
+    for (eid, start_at) in [(1, future), (2, past)] {
+        let schedule = recording_schedule!(
+            RecordingScheduleState::Rescheduling,
+            program!((0, 1, eid), start_at, "1h"),
+            service!((0, 1), "sv", channel_gr!("ch", "ch")),
+            recording_options!(format!("{eid}.m2ts"), 0)
+        );
+        assert_matches!(manager.add_schedule(schedule), Ok(()));
+    }
+
+    let changed = manager
+        .update_schedules_by_epg_programs(now, (0, 1).into())
+        .await;
+    assert!(changed);
+    assert_eq!(
+        manager.schedules[&(0, 1, 1).into()].state,
+        RecordingScheduleState::Scheduled
+    );
+    // It should have started already.
+    assert_eq!(
+        manager.schedules[&(0, 1, 2).into()].state,
+        RecordingScheduleState::Rescheduling
+    );
+}
+
+// The program comes back in EIT[p/f] without changing its start time.
+#[test(tokio::test)]
+async fn test_rescheduling_schedule_is_recorded_when_on_air() {
+    // Saved times are in milliseconds.  Drop the rest so that the saved time doesn't differ.
+    let now = chrono::Timelike::with_nanosecond(&Jst::now(), 0).unwrap();
+    let program = program!((0, 1, 1), now, "1h");
+    test_onair_program_starts_recording(
+        RecordingScheduleState::Rescheduling,
+        program.clone(),
+        onair::OnairProgramChanged {
+            service_id: (0, 1).into(),
+            current: Some(Arc::new(program)),
+            next: None,
+        },
+    )
+    .await;
+}
+
+// Only the start time of the current program changes.
+#[test(tokio::test)]
+async fn test_start_time_change_of_current_program_is_not_lost() {
+    let now = Jst::now();
+    test_onair_program_starts_recording(
+        RecordingScheduleState::Scheduled,
+        program!((0, 1, 1), now + Duration::try_hours(1).unwrap(), "1h"),
+        onair::OnairProgramChanged {
+            service_id: (0, 1).into(),
+            current: Some(Arc::new(program!((0, 1, 1), now, "1h"))),
+            next: Some(Arc::new(program!((0, 1, 2), now, "1h"))),
+        },
+    )
+    .await;
+}
+
+/// Checks that `msg` makes a manager, which has loaded a schedule, start recording it.
+async fn test_onair_program_starts_recording(
+    state: RecordingScheduleState,
+    program: EpgProgram,
+    msg: onair::OnairProgramChanged,
+) {
+    let temp_dir = TempDir::new().unwrap();
+    let config = config_for_test(temp_dir.path());
+
+    let schedule = recording_schedule!(
+        state,
+        program,
+        service!((0, 1), "sv", channel_gr!("ch", "ch")),
+        recording_options!("1.m2ts", 0)
+    );
+    let path = make_schedules_path(&config).unwrap();
+    assert!(file_util::save_json(&[schedule], path));
+
+    let notify = Arc::new(Notify::new());
+    let notify2 = notify.clone();
+    let mut started = MockRecordingStartedValidator::new();
+    started
+        .expect_emit()
+        .times(1)
+        .returning(move |_| notify2.notify_one());
+
+    let system = System::new();
+    {
+        let manager = system.spawn_actor(recording_manager!(config.clone())).await;
+        let result = manager
+            .call(RegisterEmitter::RecordingStarted(Emitter::new(started)))
+            .await;
+        assert_matches!(result, Ok(_));
+
+        manager.emit(msg).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), notify.notified())
+            .await
+            .expect("recording doesn't start");
+    }
+}
+
+#[test(tokio::test)]
 async fn test_open_content_stream() {
     let temp_dir = TempDir::new().unwrap();
     let config = config_for_test(temp_dir.path());

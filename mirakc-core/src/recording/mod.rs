@@ -2616,6 +2616,17 @@ where
                     if program.start_at != schedule.program.start_at {
                         schedule.state = RecordingScheduleState::Scheduled;
                         rescheduled.push(program_id);
+                    } else if schedule.state == RecordingScheduleState::Rescheduling
+                        && program.start_at.is_some_and(|start_at| start_at > now)
+                    {
+                        // It hasn't started yet, so wait for it again.  A program which should
+                        // have started is left to the on-air program tracker, otherwise recording
+                        // it would be retried over and over.
+                        tracing::info!(
+                            schedule.program.id = %program_id,
+                            "Back to the recording queue",
+                        );
+                        schedule.state = RecordingScheduleState::Scheduled;
                     }
                     schedule.program = program.clone();
                     changed = true;
@@ -2667,12 +2678,12 @@ where
         // The start time in EIT[p/f] may be undefined.
         if let Some(program) = msg.current {
             if program.start_at.is_some() {
-                changed = self.update_schedule_by_onair_program(program).await;
+                changed |= self.update_schedule_by_onair_program(program).await;
             }
         }
         if let Some(program) = msg.next {
             if program.start_at.is_some() {
-                changed = self.update_schedule_by_onair_program(program).await;
+                changed |= self.update_schedule_by_onair_program(program).await;
             }
         }
 
@@ -2685,15 +2696,18 @@ where
 }
 
 impl<T, E, O> RecordingManager<T, E, O> {
+    // Returns `true` if the queue has to be rebuilt.
     async fn update_schedule_by_onair_program(&mut self, program: Arc<EpgProgram>) -> bool {
         use RecordingScheduleState::*;
 
         let mut rescheduled = false;
+        let mut back_to_queue = false;
 
         if let Some(schedule) = self.schedules.get_mut(&program.id) {
             match schedule.state {
                 Scheduled | Waiting | Rescheduling => {
                     rescheduled = schedule.program.start_at != program.start_at;
+                    back_to_queue = !schedule.is_ready_for_recording();
                     schedule.program = (*program).clone();
                     schedule.state = Tracking;
                     tracing::info!(
@@ -2720,7 +2734,7 @@ impl<T, E, O> RecordingManager<T, E, O> {
             self.emit_recording_rescheduled(program.id).await;
         }
 
-        rescheduled
+        rescheduled || back_to_queue
     }
 }
 
@@ -2897,6 +2911,9 @@ pub enum RecordingScheduleState {
     /// ### Transitions
     ///
     /// - The start time of the TV program has changed via EPG
+    ///   ([`RecordingManager::update_schedules_by_epg_programs`])
+    ///   => [`Scheduled`]
+    /// - The TV program has not started yet according to EPG
     ///   ([`RecordingManager::update_schedules_by_epg_programs`])
     ///   => [`Scheduled`]
     /// - The TV program has started or is about to start
