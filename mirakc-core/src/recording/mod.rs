@@ -10,6 +10,7 @@ pub(crate) mod stub;
 use std::collections::BinaryHeap;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::hash_map::Entry;
 use std::path::Path;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -225,6 +226,106 @@ impl<T, E, O> RecordingManager<T, E, O> {
             emitter.emit(SaveSchedules).await;
         });
         self.save_retry_token = Some(token);
+    }
+
+    // There is no recorder right after startup.  Records and schedules in the `recording` state
+    // are of recordings which were interrupted by the death of the previous process.  They are
+    // not resumed, because that could overwrite what has been recorded.
+    async fn recover_interrupted_recordings<C>(&mut self, ctx: &C)
+    where
+        C: Spawn + EmitterFactory<SaveSchedules>,
+    {
+        let statuses = self.recover_interrupted_records().await;
+
+        let program_ids = self
+            .schedules
+            .values()
+            .filter(|schedule| schedule.is_recording())
+            .map(|schedule| schedule.program.id)
+            .collect_vec();
+        if program_ids.is_empty() {
+            return;
+        }
+
+        for program_id in program_ids {
+            let mut schedule = self.schedules.remove(&program_id).unwrap();
+            let (state, reason) = match statuses.get(&program_id) {
+                // The recording stopped and its record was saved, but the schedule was not.
+                Some((_, RecordingStatus::Finished)) => (RecordingScheduleState::Finished, None),
+                Some((_, RecordingStatus::Failed { reason })) => match reason {
+                    RecordingFailureReason::NeedRescheduling => {
+                        (RecordingScheduleState::Rescheduling, Some(reason.clone()))
+                    }
+                    _ => (RecordingScheduleState::Failed, Some(reason.clone())),
+                },
+                _ => (
+                    RecordingScheduleState::Failed,
+                    Some(RecordingFailureReason::Interrupted),
+                ),
+            };
+            tracing::warn!(
+                schedule.program.id = %program_id,
+                ?state,
+                "No recorder for the recording schedule",
+            );
+            schedule.state = state;
+            schedule.failure_reason = reason;
+            if schedule.is_done() {
+                self.history.push(schedule);
+            } else {
+                self.schedules.insert(program_id, schedule);
+            }
+        }
+        self.save_schedules_or_retry(ctx);
+    }
+
+    // Returns the status of the latest record of each program.
+    async fn recover_interrupted_records(
+        &self,
+    ) -> HashMap<ProgramId, (DateTime<Jst>, RecordingStatus)> {
+        let mut statuses = HashMap::new();
+        if !self.config.recording.is_records_api_enabled() {
+            return statuses;
+        }
+        let records_dir = self.config.recording.records_dir.as_ref().unwrap();
+
+        for record_path in glob_records(records_dir) {
+            // `check_records()` reports broken records.
+            let mut record = match load_record(&self.config, &record_path).await {
+                Ok((record, _)) => record,
+                Err(_) => continue,
+            };
+
+            if matches!(record.recording_status, RecordingStatus::Recording) {
+                tracing::warn!(?record_path, "Recording was interrupted, mark as failed");
+                // The last modification of the content is the best guess of when it stopped.
+                let end_time = make_content_path(&self.config, &record)
+                    .and_then(|path| path.metadata().and_then(|meta| meta.modified()).ok())
+                    .map(|time| DateTime::<chrono::Utc>::from(time).with_timezone(&Jst));
+                record.recording_end_time = end_time;
+                record.recording_duration =
+                    end_time.map(|end_time| end_time - record.recording_start_time);
+                record.recording_status = RecordingStatus::Failed {
+                    reason: RecordingFailureReason::Interrupted,
+                };
+                if !file_util::save_json(&record, &record_path) {
+                    tracing::error!(?record_path, "Failed to save");
+                }
+            }
+
+            let status = (record.recording_start_time, record.recording_status);
+            match statuses.entry(record.program.id) {
+                Entry::Vacant(entry) => {
+                    entry.insert(status);
+                }
+                Entry::Occupied(mut entry) if entry.get().0 < status.0 => {
+                    entry.insert(status);
+                }
+                Entry::Occupied(_) => (),
+            }
+        }
+
+        statuses
     }
 
     fn rebuild_queue(&mut self) {
@@ -500,6 +601,7 @@ where
         }
 
         self.load_schedules();
+        self.recover_interrupted_recordings(ctx).await;
         self.rebuild_queue();
         self.set_timer(ctx);
 
@@ -1727,7 +1829,14 @@ impl<T, E, O> RecordingManager<T, E, O> {
 
         let (record, _) = load_record(&self.config, &record_path).await?;
 
-        if matches!(record.recording_status, RecordingStatus::Recording) {
+        // The status is not enough, because it's left as `recording` if it cannot be saved.
+        let recording = self
+            .recorders
+            .get(&record.program.id)
+            .is_some_and(|recorder| {
+                RecordId::from((recorder.started_at, record.program.id)) == record.id
+            });
+        if recording {
             tracing::warn!(
                 ?record_path,
                 "Cannot remove the record while it's recording"
@@ -2276,6 +2385,8 @@ pub enum RecordingFailureReason {
     ProgramEnded,
     ScheduleExpired,
     RemovedFromEpg,
+    /// The process died while recording.
+    Interrupted,
 }
 
 #[async_trait]

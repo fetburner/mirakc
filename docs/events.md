@@ -121,6 +121,13 @@ An event sent when recording for a TV program is failed.
             "type": { "type": "string", "const": "removed-from-epg" },
           }
         },
+        // interrupted: the process died while recording
+        {
+          "type": "object",
+          "properties": {
+            "type": { "type": "string", "const": "interrupted" },
+          }
+        },
       ]
     }
   }
