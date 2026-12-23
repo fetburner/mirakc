@@ -104,7 +104,7 @@ fn test_save_and_load() {
 
     let num_schedules = manager.schedules.len();
 
-    manager.save_schedules();
+    assert_matches!(manager.save_schedules(), Ok(()));
     assert!(make_schedules_path(&config).unwrap().is_file());
 
     let mut manager = recording_manager!(config.clone());
@@ -113,6 +113,160 @@ fn test_save_and_load() {
     assert!(manager.schedules.contains_key(&(0, 1, 1).into()));
     assert!(manager.schedules.contains_key(&(0, 1, 2).into()));
     assert!(manager.schedules.contains_key(&(0, 1, 3).into()));
+}
+
+#[test(tokio::test)]
+async fn test_requests_fail_if_schedules_cannot_be_saved() {
+    let now = Jst::now();
+
+    let temp_dir = TempDir::new().unwrap();
+    let config = config_for_test(temp_dir.path());
+    let schedule = |eid: u16, state, tags: HashSet<String>| {
+        recording_schedule!(
+            state,
+            program!((0, 1, eid), now + Duration::try_hours(1).unwrap(), "1h"),
+            service!((0, 1), "sv", channel_gr!("ch", "ch")),
+            recording_options!(format!("{eid}.m2ts"), 0),
+            tags
+        )
+    };
+    let tagged = || hashset!["tag".to_string()];
+
+    let mut manager = recording_manager!(config.clone());
+    manager
+        .add_schedule(schedule(1, RecordingScheduleState::Tracking, tagged()))
+        .unwrap();
+    manager
+        .add_schedule(schedule(2, RecordingScheduleState::Scheduled, tagged()))
+        .unwrap();
+    manager
+        .history
+        .push(schedule(3, RecordingScheduleState::Finished, hashset![]));
+    manager.save_schedules().unwrap();
+    let saved = std::fs::read(make_schedules_path(&config).unwrap()).unwrap();
+
+    let system = System::new();
+    {
+        let manager = system.spawn_actor(recording_manager!(config.clone())).await;
+        let new_schedule = || schedule(4, RecordingScheduleState::Scheduled, hashset![]);
+        let program_id = ProgramId::from((0, 1, 1));
+
+        let blocker = break_schedules_file(&config);
+
+        let result = manager
+            .call(AddRecordingSchedule {
+                schedule: new_schedule(),
+            })
+            .await;
+        assert_matches!(result, Ok(Err(Error::SaveFailed(_))));
+
+        let result = manager
+            .call(StartRecording {
+                schedule: new_schedule(),
+            })
+            .await;
+        assert_matches!(result, Ok(Err(Error::SaveFailed(_))));
+        let recorders = manager.call(QueryRecordingRecorders).await.unwrap();
+        assert!(recorders.is_empty());
+
+        let result = manager.call(RemoveRecordingSchedule { program_id }).await;
+        assert_matches!(result, Ok(Err(Error::SaveFailed(_))));
+
+        for target in [RemovalTarget::Tag("tag".to_string()), RemovalTarget::All] {
+            let result = manager.call(RemoveRecordingSchedules { target }).await;
+            assert_matches!(result, Ok(Err(Error::SaveFailed(_))));
+        }
+
+        let result = manager.call(DeleteRecordingHistory).await;
+        assert_matches!(result, Ok(Err(Error::SaveFailed(_))));
+
+        // Nothing has changed.
+        let schedules = manager.call(QueryRecordingSchedules).await.unwrap();
+        assert_eq!(schedules.len(), 2);
+        let history = manager.call(QueryRecordingHistory).await.unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(
+            std::fs::read(make_schedules_path(&config).unwrap()).unwrap(),
+            saved
+        );
+
+        std::fs::remove_dir(blocker).unwrap();
+
+        // The same requests succeed.
+        let result = manager
+            .call(AddRecordingSchedule {
+                schedule: new_schedule(),
+            })
+            .await;
+        assert_matches!(result, Ok(Ok(_)));
+        let result = manager.call(RemoveRecordingSchedule { program_id }).await;
+        assert_matches!(result, Ok(Ok(_)));
+        let result = manager.call(DeleteRecordingHistory).await;
+        assert_matches!(result, Ok(Ok(())));
+
+        let mut manager = recording_manager!(config.clone());
+        manager.load_schedules();
+        assert_eq!(manager.schedules.len(), 2);
+        assert!(manager.schedules.contains_key(&(0, 1, 2).into()));
+        assert!(manager.schedules.contains_key(&(0, 1, 4).into()));
+        assert!(manager.history.is_empty());
+    }
+}
+
+#[test(tokio::test(start_paused = true))]
+async fn test_retry_to_save_schedules() {
+    let now = Jst::now();
+
+    let temp_dir = TempDir::new().unwrap();
+    let config = config_for_test(temp_dir.path());
+
+    let mut manager = recording_manager!(config.clone());
+    manager
+        .add_schedule(recording_schedule!(
+            RecordingScheduleState::Waiting,
+            program!((0, 1, 1), now + Duration::try_hours(1).unwrap(), "1h"),
+            service!((0, 1), "sv", channel_gr!("ch", "ch")),
+            recording_options!("1.m2ts", 0)
+        ))
+        .unwrap();
+    manager.save_schedules().unwrap();
+    let saved_state = || {
+        let mut manager = recording_manager!(config.clone());
+        manager.load_schedules();
+        manager.schedules[&(0, 1, 1).into()].state
+    };
+
+    let system = System::new();
+    {
+        let manager = system.spawn_actor(recording_manager!(config.clone())).await;
+
+        let blocker = break_schedules_file(&config);
+        manager
+            .emit(TunerAvailable {
+                index: 0,
+                channel_types: vec![ChannelType::GR],
+            })
+            .await;
+        let schedules = manager.call(QueryRecordingSchedules).await.unwrap();
+        assert_eq!(schedules[0].state, RecordingScheduleState::Scheduled);
+        assert_eq!(saved_state(), RecordingScheduleState::Waiting);
+
+        std::fs::remove_dir(blocker).unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(SAVE_RETRY_SECS + 1)).await;
+        // Wait for the retry to be handled.
+        manager.call(QueryRecordingSchedules).await.unwrap();
+        assert_eq!(saved_state(), RecordingScheduleState::Scheduled);
+    }
+}
+
+/// Makes saving of schedules fail until the returned directory is removed.
+fn break_schedules_file(config: &Config) -> std::path::PathBuf {
+    // The file is replaced with `<path>.new`, which cannot be created over a directory.
+    let path = make_schedules_path(config)
+        .unwrap()
+        .with_extension("json.new");
+    std::fs::create_dir(&path).unwrap();
+    path
 }
 
 #[test]
