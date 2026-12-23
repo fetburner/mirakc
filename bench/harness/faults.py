@@ -45,6 +45,10 @@ BIG_CONTENT = 1_500_000_000
 SCENARIOS = {}
 
 
+class NotApplicable(Exception):
+    """The scenario has no meaning for the storage of the binary."""
+
+
 def scenario(name, variants=(None,), **fixture):
     """Registers a scenario, once for each variant."""
 
@@ -114,9 +118,13 @@ class Mirakc:
             schedules=options.get("schedules", 40), records=options.get("records", 10),
             port=args.port, concurrent=2, streams=0, rate=200_000, drop_every=0,
             epg_update_secs=options.get("epg_update_secs", 0),
+            # The fixture is imported by the first start of each scenario.
+            storage="json", sqlite=[],
         )
         recording.prepare(fixture, self.root)
         config = json.loads((self.root / "config.yml").read_text())
+        if args.sqlite:
+            config["sqlite"] = run.parse_sqlite_config(args.sqlite)
         config["pre-filters"] = {
             "fail": {"command": "false"},
             "retry": {"command": "sh -c 'exit 222'"},
@@ -136,6 +144,57 @@ class Mirakc:
 
     def content_path(self, record):
         return self.root / "recording" / record["content"]["path"]
+
+    # Storage.  B keeps schedules and records in a database instead of the JSON files.
+
+    @property
+    def sqlite(self):
+        return self.args.storage == "sqlite"
+
+    @property
+    def database_path(self):
+        return self.root / "recording" / "mirakc.sqlite3"
+
+    def database_files(self):
+        return [
+            self.database_path.with_name(self.database_path.name + suffix)
+            for suffix in ("", "-wal", "-journal")
+        ]
+
+    def is_stored(self, path):
+        """Whether `path` is one of the JSON files which the database replaces."""
+        return path == self.schedules_path or path.parent == self.root / "records"
+
+    def saved(self, *json_paths):
+        """The files to make a save fail on.  None means any file."""
+        return self.database_files() if self.sqlite else list(json_paths)
+
+    def query(self, sql, *params):
+        """Reads a copy of the database, which leaves the files of mirakc as they are."""
+        with tempfile.TemporaryDirectory(dir=self.workdir) as directory:
+            for path in self.database_files():
+                if path.exists():
+                    shutil.copy(path, Path(directory) / path.name)
+            db = sqlite3.connect(Path(directory) / self.database_path.name)
+            try:
+                return db.execute(sql, params).fetchall()
+            finally:
+                db.close()
+
+    def record_data(self, record_id):
+        """The saved record, or None."""
+        if not self.sqlite:
+            try:
+                return json.loads(self.record_path(record_id).read_text())
+            except FileNotFoundError:
+                return None
+        rows = self.query("SELECT data FROM records WHERE id = ?", record_id)
+        return json.loads(rows[0][0]) if rows else None
+
+    def record_saved(self, record_id):
+        if not self.sqlite:
+            return self.record_path(record_id).exists()
+        return bool(self.query("SELECT 1 FROM records WHERE id = ?", record_id))
 
     def start(self, settle=True):
         limits = argparse.Namespace(
@@ -178,6 +237,13 @@ class Mirakc:
         self.stop()
         return self.start(settle)
 
+    def restart_after_failure(self):
+        """A failed commit of SQLite may come back after a crash, but not after a shutdown."""
+        if not self.sqlite:
+            return self.restart()
+        self.kill()
+        return self.start()
+
     def died(self, timeout=15):
         try:
             self.server.process.wait(timeout=timeout)
@@ -191,7 +257,10 @@ class Mirakc:
         return Injection(self.server.pid, log, call, what, paths)
 
     def fault(self, name, paths=()):
-        return self.inject(*FAULTS[name], paths=paths)
+        call, what = FAULTS[name]
+        if self.sqlite and call == "rename" and self.database_path in paths:
+            raise NotApplicable("SQLite does not replace files by rename")
+        return self.inject(call, what, paths=paths)
 
     # API
 
@@ -263,6 +332,13 @@ class Mirakc:
                 pass
             except ValueError:
                 broken.append(f"{path.name} is broken")
+        if self.sqlite and self.database_path.exists():
+            try:
+                result = self.query("PRAGMA integrity_check")
+            except sqlite3.DatabaseError as err:
+                result = str(err)
+            if result != [("ok",)]:
+                broken.append(f"the database is broken: {result}")
         return broken
 
 
@@ -282,7 +358,13 @@ def inode(path):
 
 
 def kill_while_saving(m, point, path, trigger):
-    """Kills mirakc at `point` of the atomic replacement of `path` which `trigger()` causes."""
+    """Kills mirakc at `point` of the atomic replacement of `path` which `trigger()` causes.
+
+    For the database, the points are those of a commit: before writing to the WAL, before
+    fdatasync() of it, and after that but before the response.
+    """
+    if m.sqlite and m.is_stored(path):
+        return kill_while_committing(m, point, trigger)
     new_path = path.with_name(path.name + ".new")
     if point == "before-write":
         injection = m.inject("write", "signal=SIGKILL", [new_path])
@@ -299,6 +381,35 @@ def kill_while_saving(m, point, path, trigger):
             os.killpg(m.server.pid, signal.SIGKILL)
         if not m.died():
             raise NotInjected(f"mirakc was not killed {point} of {path.name}")
+    thread.join(timeout=15)
+
+
+def modified_at(path):
+    try:
+        return path.stat().st_mtime_ns
+    except FileNotFoundError:
+        return None
+
+
+def kill_while_committing(m, point, trigger):
+    wal = m.database_path.with_name(m.database_path.name + "-wal")
+    if point == "before-write":
+        injection = m.inject("write", "signal=SIGKILL", m.database_files())
+    elif point == "before-rename":
+        injection = m.inject("fsync", "signal=SIGKILL", m.database_files())
+    else:
+        injection = m.inject("fsync", "delay_exit=10000000", m.database_files())
+    with injection:
+        before = modified_at(wal)
+        thread = threading.Thread(target=trigger, daemon=True)
+        thread.start()
+        if point == "after-rename":
+            wait_for(lambda: injection.log().count("sync(") > 0 and modified_at(wal) != before,
+                     message="nothing is committed")
+            time.sleep(1)
+            os.killpg(m.server.pid, signal.SIGKILL)
+        if not m.died():
+            raise NotInjected(f"mirakc was not killed {point} of a commit")
     thread.join(timeout=15)
 
 
@@ -347,14 +458,14 @@ def schedule_fault(m, variant):
     operation, fault = variant.split("/")
     m.start()
     request, before, after, listed = schedule_operation(m, operation)
-    with m.fault(fault, [f"{m.schedules_path}.new"]) as injection:
+    with m.fault(fault, m.saved(f"{m.schedules_path}.new")) as injection:
         status, _ = m.request(*request)
         current = set(listed())
     injection.require()
     violations = []
     if status is not None and status < 300:
         violations.append(f"{status} although the save failed")
-        m.restart()
+        m.restart_after_failure()
         if set(listed()) != after:
             violations.append("the change is lost by a restart")
     else:
@@ -365,7 +476,7 @@ def schedule_fault(m, variant):
             if retry != 201:
                 violations.append(f"the retry is answered with {retry}")
             before = after
-        m.restart()
+        m.restart_after_failure()
         if set(listed()) != before:
             violations.append("the state after a restart differs")
     return violations + m.broken_files()
@@ -414,7 +525,7 @@ def record_start_fault(m, fault):
     # A new subscriber receives `recording.record-saved` for each of the existing records.
     existing = set(m.records())
     events = Events(m.args.port)
-    with m.fault(fault) as injection:
+    with m.fault(fault, m.saved()) as injection:
         status = m.start_recording(program_id)
         time.sleep(0.5)
         recorders = m.recorders()
@@ -435,6 +546,10 @@ def record_start_fault(m, fault):
         violations.append("recording.record-saved although nothing is saved")
     m.kill()
     m.start()
+    if status is None or status >= 300:
+        left = m.records_of(program_id) or program_id in (m.schedules() | m.history())
+        if left:
+            violations.append("the schedule or the record comes back after a crash")
     return violations + check_consistency(m, program_id) + m.broken_files()
 
 
@@ -456,7 +571,7 @@ def record_stop_fault(m, fault):
     [program_id] = m.new_programs()
     record = recording_of(m, program_id)
     events = Events(m.args.port)
-    with m.fault(fault) as injection:
+    with m.fault(fault, m.saved()) as injection:
         status, _ = m.request("DELETE", f"/api/recording/recorders/{program_id}")
         events.wait("recording.stopped", "recording.record-broken", timeout=5)
         time.sleep(0.5)
@@ -498,7 +613,9 @@ def record_stop_kill(m, variant):
 def record_start_kill(m, variant):
     m.start()
     [program_id] = m.new_programs()
-    if variant == "record":
+    if variant == "record" and m.sqlite:
+        kill_while_committing(m, "before-write", lambda: m.start_recording(program_id))
+    elif variant == "record":
         # The first file replaced by the request is the new record.
         with m.inject("rename", "signal=SIGKILL"):
             m.start_recording(program_id)
@@ -543,7 +660,7 @@ def record_failure(m, fault):
             violations.append("no recording.failed")
         time.sleep(0.5)
     else:
-        with m.fault(fault) as injection:
+        with m.fault(fault, m.saved()) as injection:
             m.start_recording(program_id, preFilters=["fail"])
             events.wait("recording.failed", "recording.record-broken", timeout=5)
             time.sleep(0.5)
@@ -623,7 +740,12 @@ def removal(m, record, purge):
 def record_remove_fault(m, error):
     m.start()
     record = a_record(m)
-    with m.inject("unlink", f"error={error.upper()}", [m.record_path(record["id"])]) as injection:
+    if not m.sqlite:
+        fault = ("unlink", f"error={error.upper()}", [m.record_path(record["id"])])
+    else:
+        call = "fsync" if error == "eio" else "write"
+        fault = (call, f"error={error.upper()}", m.database_files())
+    with m.inject(*fault) as injection:
         status, body = removal(m, record, purge=False)
         listed = record["id"] in m.records()
     injection.require()
@@ -643,16 +765,21 @@ def record_purge_fault(m, variant):
     m.start()
     record = a_record(m)
     content_path = m.content_path(record)
-    path = content_path if variant.startswith("content") else m.record_path(record["id"])
-    with m.inject("unlink", "error=EIO", [path]) as injection:
+    if variant.startswith("content"):
+        fault = ("unlink", "error=EIO", [content_path])
+    elif not m.sqlite:
+        fault = ("unlink", "error=EIO", [m.record_path(record["id"])])
+    else:
+        fault = ("fsync", "error=EIO", m.database_files())
+    with m.inject(*fault) as injection:
         status, body = removal(m, record, purge=True)
     injection.require()
     violations = []
     if status == 200 and body["recordRemoved"] and variant.startswith("record"):
         violations.append("recordRemoved although the removal failed")
-    if content_path.exists() and not m.record_path(record["id"]).exists():
+    if content_path.exists() and not m.record_saved(record["id"]):
         violations.append("the content remains without its record")
-    elif m.record_path(record["id"]).exists():
+    elif m.record_saved(record["id"]):
         status, body = removal(m, record, purge=True)
         if status != 200 or not body["recordRemoved"]:
             violations.append(f"the retry fails: {status}")
@@ -664,13 +791,18 @@ def record_purge_kill(m, target):
     m.start()
     record = a_record(m)
     content_path = m.content_path(record)
-    path = content_path if target == "content" else m.record_path(record["id"])
-    with m.inject("unlink", "signal=SIGKILL", [path]):
+    if target == "content":
+        fault = ("unlink", "signal=SIGKILL", [content_path])
+    elif not m.sqlite:
+        fault = ("unlink", "signal=SIGKILL", [m.record_path(record["id"])])
+    else:
+        fault = ("write", "signal=SIGKILL", m.database_files())
+    with m.inject(*fault):
         removal(m, record, purge=True)
         if not m.died():
             raise NotInjected(f"mirakc was not killed while removing the {target}")
     violations = []
-    if content_path.exists() and not m.record_path(record["id"]).exists():
+    if content_path.exists() and not m.record_saved(record["id"]):
         violations.append("the content remains without its record")
     m.start()
     if record["id"] in m.records():
@@ -764,7 +896,7 @@ def sha256_remove(m, _):
     violations = []
     if any(e["recordId"] == record["id"] for e in events.of("recording.record-broken")):
         violations.append("recording.record-broken for the removed record")
-    if record["id"] in m.records() or m.record_path(record["id"]).exists():
+    if record["id"] in m.records() or m.record_saved(record["id"]):
         violations.append("the removed record is back")
     return violations
 
@@ -777,7 +909,10 @@ def sha256_save_fault(m, fault):
     m.start(settle=False)
     events = Events(m.args.port)
     wait_for(lambda: is_open(m.server.pid, content_path), message="no calculation")
-    with m.fault(fault, [f"{record_path}.new"]) as injection:
+    with m.fault(fault, m.saved(f"{record_path}.new")) as injection:
+        if m.sqlite:
+            # Other changes may be saved while the SHA-256 is calculated.
+            wait_for(lambda: not is_open(m.server.pid, content_path), timeout=120)
         wait_for(lambda: injection.fired(), timeout=120, message="the record is not saved")
         time.sleep(1)
         calculated = events.of("recording.content-sha256-calculated")
@@ -801,8 +936,9 @@ def sha256_kill(m, _):
     wait_for(lambda: is_open(m.server.pid, content_path), message="no calculation")
     m.kill()
     try:
-        json.loads(m.record_path(record["id"]).read_text())
-    except ValueError:
+        if m.record_data(record["id"]) is None:
+            return ["the record is lost"]
+    except (ValueError, sqlite3.DatabaseError):
         return ["the record is broken"]
     m.start(settle=False)
     wait_for(lambda: sha256_of(m, record["id"]), timeout=120,
@@ -888,7 +1024,8 @@ def corrupt_schedules(m, _):
     m.schedules_path.write_bytes(corrupted)
     m.start()
     violations = []
-    if b"Failed to load" not in m.server.log_path.read_bytes():
+    message = b"Failed to import" if m.sqlite else b"Failed to load"
+    if message not in m.server.log_path.read_bytes():
         violations.append("the failure to load is not logged")
     [program_id] = m.new_programs()
     m.request("POST", "/api/recording/schedules", {
@@ -899,6 +1036,88 @@ def corrupt_schedules(m, _):
     )
     if not kept:
         violations.append("the unreadable schedules are overwritten")
+    return violations
+
+
+# only for the database
+
+
+def require_sqlite(m):
+    if not m.sqlite:
+        raise NotApplicable("only for a binary which saves to the database")
+
+
+def a_saved_schedule(m):
+    [program_id] = m.new_programs()
+    status, _ = m.request("POST", "/api/recording/schedules", {
+        "programId": program_id, "options": {"contentPath": "faults.m2ts"}})
+    if status != 201:
+        raise RuntimeError(f"cannot add a schedule: {status}")
+    return program_id
+
+
+@scenario("database/wal-left")
+def database_wal_left(m, _):
+    """Starts with a committed transaction which is only in the WAL."""
+    require_sqlite(m)
+    m.start()
+    program_id = a_saved_schedule(m)
+    before = set(m.schedules())
+    m.kill()
+    wal = m.database_path.with_name(m.database_path.name + "-wal")
+    if not wal.exists() or wal.stat().st_size == 0:
+        raise RuntimeError("no WAL is left")
+    m.start()
+    violations = m.broken_files()
+    if program_id not in m.schedules() or set(m.schedules()) != before:
+        violations.append("a committed change is lost")
+    return violations
+
+
+@scenario("database/checkpoint-kill", ["write", "sync"])
+def database_checkpoint_kill(m, point):
+    """Killed in the checkpoint at shutdown, which is what writes to the database file."""
+    require_sqlite(m)
+    m.start()
+    a_saved_schedule(m)
+    before = set(m.schedules())
+    call = "write" if point == "write" else "fsync"
+    with m.inject(call, "signal=SIGKILL", [m.database_path]):
+        os.kill(m.server.pid, signal.SIGTERM)
+        if not m.died():
+            raise NotInjected("mirakc was not killed in a checkpoint")
+    violations = m.broken_files()
+    m.stop()
+    m.start()
+    if set(m.schedules()) != before:
+        violations.append("a committed change is lost")
+    return violations
+
+
+@scenario("database/corrupt", ["header", "page"])
+def database_corrupt(m, part):
+    """A database which cannot be read must not be overwritten."""
+    require_sqlite(m)
+    m.start()
+    a_saved_schedule(m)
+    m.stop()
+    data = bytearray(m.database_path.read_bytes())
+    begin, end = (0, 100) if part == "header" else (4096, len(data))
+    data[begin:end] = b"\xa5" * (end - begin)
+    m.database_path.write_bytes(data)
+    m.start()
+    violations = []
+    log = m.server.log_path.read_bytes()
+    if b"ERROR" not in log:
+        violations.append("no error log")
+    [program_id] = m.new_programs()
+    status, _ = m.request("POST", "/api/recording/schedules", {
+        "programId": program_id, "options": {"contentPath": "faults-2.m2ts"}})
+    if status is not None and status < 300:
+        violations.append(f"{status} although the database is broken")
+    m.stop()
+    if m.database_path.read_bytes() != bytes(data):
+        violations.append("the broken database is overwritten")
     return violations
 
 
@@ -983,6 +1202,9 @@ def run_scenario(args, name, out):
         violations = function(m, variant)
         verdict = "violation" if violations else "ok"
         details = violations
+    except NotApplicable as err:
+        verdict = "not-applicable"
+        details = [str(err)]
     except Exception as err:
         verdict = "error"
         details = [f"{type(err).__name__}: {err}"]
@@ -991,7 +1213,7 @@ def run_scenario(args, name, out):
     finally:
         if m:
             m.stop()
-    if verdict != "ok":
+    if verdict in ("violation", "error"):
         log = workdir / "mirakc.log"
         if log.exists():
             shutil.copy(log, out / f"{name.replace('/', '_')}.log")
@@ -1003,7 +1225,10 @@ def run_scenario(args, name, out):
 
 
 def write_summary(path, env, results):
-    labels = {"ok": "契約どおり", "violation": "契約違反", "error": "判定不能"}
+    labels = {
+        "ok": "契約どおり", "violation": "契約違反", "error": "判定不能",
+        "not-applicable": "対象外",
+    }
     lines = [
         f"# {env['label']} ({env['env_name']})", "",
         f"- binary: {env['version']}",
@@ -1035,6 +1260,7 @@ def parse_args(argv=None):
     parser.add_argument("--port", type=int, default=40772)
     parser.add_argument("--workdir")
     parser.add_argument("--verbose", action="store_true")
+    run.add_storage_arguments(parser)
     args = parser.parse_args(argv)
     if not args.list and not (args.binary and args.label):
         parser.error("--binary and --label are required")
@@ -1073,6 +1299,8 @@ def main():
         "kernel": os.uname().release,
         "strace": (run.command_output(["strace", "-V"]) or "").split("\n")[0],
         "seed": args.seed,
+        "storage": args.storage,
+        "sqlite": args.sqlite,
     }
     (out / "env.json").write_text(json.dumps(env, indent=2) + "\n")
     results = []

@@ -506,6 +506,63 @@ def file_sizes(root):
     return sizes
 
 
+def add_storage_arguments(parser):
+    parser.add_argument(
+        "--storage", choices=["json", "sqlite"], default="json",
+        help="where the binary keeps schedules and records; sqlite for B",
+    )
+    parser.add_argument(
+        "--sqlite", action="append", default=[], metavar="KEY=VALUE",
+        help="set a value in the `sqlite` section of the config, e.g. synchronous=extra",
+    )
+
+
+def parse_sqlite_config(settings):
+    config = {}
+    for setting in settings:
+        key, separator, value = setting.partition("=")
+        if not separator:
+            raise ValueError(f"not KEY=VALUE: {setting}")
+        config[key] = int(value) if value.isdigit() else value
+    return config
+
+
+def configure_storage(args, root):
+    if args.sqlite:
+        config = json.loads((root / "config.yml").read_text())
+        config["sqlite"] = parse_sqlite_config(args.sqlite)
+        (root / "config.yml").write_text(json.dumps(config, indent=2) + "\n")
+
+
+def import_fixture(args, root, expected):
+    """Makes the state of B after the import of the JSON files, which are removed then.
+
+    The content files are moved away while mirakc imports, so that no SHA-256 is calculated in
+    advance, which the other configurations have to do while they are measured.
+    """
+    basedir = root / "recording"
+    hidden = root.parent / "hidden-content"
+    contents = [path for path in basedir.rglob("*.m2ts")]
+    for path in contents:
+        target = hidden / path.relative_to(basedir)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        path.rename(target)
+    limits = argparse.Namespace(memory_limit=None, binary=args.binary, epg_fresh=True)
+    server = Server(limits, root, args.port)
+    try:
+        wait_ready(server, expected, args.timeout * 4)
+    finally:
+        server.stop()
+        for path in contents:
+            (hidden / path.relative_to(basedir)).rename(path)
+        shutil.rmtree(hidden, ignore_errors=True)
+    if not (basedir / "mirakc.sqlite3").is_file():
+        raise RuntimeError("no database: is the binary B?")
+    (basedir / "schedules.v1.json").unlink()
+    for path in (root / "records").glob("*.record.json"):
+        path.unlink()
+
+
 def prepare(args, root):
     if root.exists():
         shutil.rmtree(root)
@@ -514,7 +571,11 @@ def prepare(args, root):
         "--size", args.size, "--schedules", str(args.schedules), "--records", str(args.records),
         "--port", str(args.port), "--epg-cache",
     ]
-    return generate.generate(generate.parse_args(argv))["expected"]
+    expected = generate.generate(generate.parse_args(argv))["expected"]
+    configure_storage(args, root)
+    if args.storage == "sqlite":
+        import_fixture(args, root, expected)
+    return expected
 
 
 def startup_trial(args, root, results, run, trial):
@@ -737,6 +798,7 @@ def parse_args(argv=None):
     parser.add_argument("--syscalls", action="store_true", help="also count system calls (strace)")
     parser.add_argument("--port", type=int, default=40772)
     parser.add_argument("--workdir", help="on the filesystem to be measured")
+    add_storage_arguments(parser)
     args = parser.parse_args(argv)
     if args.smoke:
         for key, value in SMOKE.items():
