@@ -108,6 +108,13 @@ impl History {
         self.entries.push(schedule);
     }
 
+    /// Cancels the last [`History::push`], which has not been saved.
+    pub fn discard_last(&mut self) {
+        let change = self.changes.pop();
+        debug_assert!(matches!(change, Some(HistoryChange::Add(_))));
+        self.entries.pop();
+    }
+
     /// Returns `true` if any entry has been removed.
     pub fn expire(&mut self, until: DateTime<Jst>) -> bool {
         let len = self.entries.len();
