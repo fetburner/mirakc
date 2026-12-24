@@ -1114,9 +1114,20 @@ async fn test_start_recording() {
         .once()
         .in_sequence(&mut seq);
 
+    // The "live" stream stays open until the record has been checked.  Otherwise the
+    // recording may finish before the check.
+    let tuner = TunerManagerStub::default();
+
     let system = System::new();
     {
-        let manager = system.spawn_actor(recording_manager!(config.clone())).await;
+        let manager = system
+            .spawn_actor(recording_manager!(
+                config.clone(),
+                tuner.clone(),
+                EpgStub,
+                OnairProgramManagerStub
+            ))
+            .await;
 
         let result = manager
             .call(RegisterEmitter::RecordSaved(Emitter::new(record_saved)))
@@ -1135,7 +1146,7 @@ async fn test_start_recording() {
                 schedule: recording_schedule!(
                     RecordingScheduleState::Scheduled,
                     program!(program_id, now, "1h"),
-                    service!((0, 1), "sv", channel_gr!("ch", "ch")),
+                    service!((0, 1), "sv", channel_gr!("ch", "live")),
                     recording_options!(content_filename, 0)
                 ),
             })
@@ -1155,6 +1166,11 @@ async fn test_start_recording() {
                 assert_eq!(record.content_type, "video/MP2T");
                 assert!(record.content_sha256.is_none());
             });
+        });
+
+        // End the stream.
+        tuner.fire(StopStreaming {
+            id: Default::default(),
         });
 
         // Waiting for the last RecordSaved.
@@ -1246,9 +1262,20 @@ async fn test_start_recording_without_content_path() {
         .once()
         .in_sequence(&mut seq);
 
+    // The "live" stream stays open until the record has been checked.  Otherwise the
+    // recording may finish before the check.
+    let tuner = TunerManagerStub::default();
+
     let system = System::new();
     {
-        let manager = system.spawn_actor(recording_manager!(config.clone())).await;
+        let manager = system
+            .spawn_actor(recording_manager!(
+                config.clone(),
+                tuner.clone(),
+                EpgStub,
+                OnairProgramManagerStub
+            ))
+            .await;
 
         let result = manager
             .call(RegisterEmitter::RecordSaved(Emitter::new(record_saved)))
@@ -1267,7 +1294,7 @@ async fn test_start_recording_without_content_path() {
                 schedule: recording_schedule!(
                     RecordingScheduleState::Scheduled,
                     program!(program_id, now, "1h"),
-                    service!((0, 1), "sv", channel_gr!("ch", "ch")),
+                    service!((0, 1), "sv", channel_gr!("ch", "live")),
                     recording_options!(0)
                 ),
             })
@@ -1286,6 +1313,11 @@ async fn test_start_recording_without_content_path() {
                 assert!(record.content_path.to_str().unwrap().ends_with(".content"));
                 assert!(record.content_sha256.is_none());
             });
+        });
+
+        // End the stream.
+        tuner.fire(StopStreaming {
+            id: Default::default(),
         });
 
         // Waiting for the last RecordSaved.
