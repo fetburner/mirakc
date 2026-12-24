@@ -85,9 +85,9 @@ def give_back(user):
     subprocess.run(["chown", "-R", f"{user.uid}:{user.gid}", str(ROOT / "bench")])
 
 
-def check_environment(memory_limit=True):
-    if platform.system() != "Linux" or platform.machine() != "x86_64":
-        die("Linux on x86_64 is required")
+def check_environment(memory_limit=True, machines=("x86_64",)):
+    if platform.system() != "Linux" or platform.machine() not in machines:
+        die(f"Linux on {' or '.join(machines)} is required")
     if sys.version_info < (3, 11):
         die("Python 3.11 or later is required")
     for tool in ("git", "strace", "findmnt"):

@@ -26,9 +26,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "fixtures"))
 import generate  # noqa: E402
 
 CLOCK_TICK = os.sysconf("SC_CLK_TCK")
-TRACED = "openat,open,stat,lstat,newfstatat,statx,fsync,fdatasync,rename,renameat,renameat2"
+# `?` lets strace skip the calls which the architecture doesn't have, such as open() on aarch64.
+TRACED = "openat,?open,?stat,?lstat,?newfstatat,statx,fsync,fdatasync,?rename,?renameat,renameat2"
 WRITE_CALLS = "write,writev,pwrite64,pwritev,pwritev2"
-PROCESS_CALLS = "execve,clone,clone3,fork,vfork"
+PROCESS_CALLS = "execve,clone,clone3,?fork,?vfork"
 
 
 def percentile(values, q):

@@ -1,7 +1,7 @@
 name: bench-compare
 
-# Compares A, A' and B on GitHub-hosted runners (issue #31).  Push to a `bench/run-*` branch in
-# order to start it.
+# Compares A, A' and B on GitHub-hosted x64 and arm64 runners (issues #31 and #33).  Push to a
+# `bench/run-*` branch in order to start it.  A branch ending with `-arm64` runs on arm64 only.
 on:
   push:
     branches:
@@ -16,7 +16,8 @@ jobs:
       matrix:
         # The configurations are compared within a job, on the same runner.
         part: [select, round-1, round-2, round-3, round-4, round-5]
-    runs-on: ubuntu-24.04
+        runner: ${{ fromJSON(endsWith(github.ref_name, '-arm64') && '["ubuntu-24.04-arm"]' || '["ubuntu-24.04", "ubuntu-24.04-arm"]') }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 360
     permissions:
       contents: write  # to push the results to a branch
@@ -39,7 +40,7 @@ jobs:
         if: always()
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          BRANCH: bench/results-31/${{ github.run_id }}-${{ matrix.part }}
+          BRANCH: bench/results-31/${{ github.run_id }}-${{ matrix.runner }}-${{ matrix.part }}
         run: |
           test -d bench/results/31 || exit 0
           git config user.name 'github-actions[bot]'
