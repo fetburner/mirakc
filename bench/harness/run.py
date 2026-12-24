@@ -308,6 +308,12 @@ def environment(args, workdir):
     }
 
 
+def sqlite_compile_options(log):
+    """Logged only with `RUST_LOG=info,mirakc_core::sqlite=debug`, otherwise None."""
+    match = re.search(r"sqlite\.compile_options\S*?=(?:\x1b\[[0-9;]*m)*(\[.*?\])", read_text(log, ""))
+    return match and re.findall(r'"([^"]*)"', match[1])
+
+
 def sqlite_version(log):
     """The version that the binary logs at startup, or None for a binary without SQLite."""
     match = re.search(r"sqlite\.version\S*?=(?:\x1b\[[0-9;]*m)*([\d.]+)", read_text(log, ""))
@@ -847,6 +853,7 @@ def main():
             api_run(args, root, results, run)
             if run == 0:
                 env["sqlite_version"] = sqlite_version(workdir / "mirakc.log")
+                env["sqlite_compile_options"] = sqlite_compile_options(workdir / "mirakc.log")
                 (out / "env.json").write_text(json.dumps(env, indent=2) + "\n")
             print(f"run {run + 1}/{args.runs} done", file=sys.stderr)
         if args.syscalls:

@@ -166,6 +166,42 @@ class Load:
             else:
                 flag.touch()
 
+    def write_schedules(self, program_ids):
+        """Adds and removes schedules, so that the database is written and checkpointed."""
+        client = Client(self.args.port)
+        trial = 0
+        while not self.stop.wait(self.args.write_interval):
+            program_id = program_ids[trial % len(program_ids)]
+            started = time.perf_counter()
+            status, _ = client.request("POST", "/api/recording/schedules", {
+                "programId": program_id,
+                "options": {"contentPath": f"writes/{program_id}.m2ts"},
+            })
+            latency = (time.perf_counter() - started) * 1000
+            # An EPG update may have removed the program.
+            if status == 404:
+                trial += 1
+                continue
+            if status != 201:
+                raise RuntimeError(f"POST a schedule: {status}")
+            self.add(f"schedule_add ({self.phase})", "latency", latency, "ms", trial)
+            status, _ = client.request("DELETE", f"/api/recording/schedules/{program_id}")
+            if status != 200:
+                raise RuntimeError(f"DELETE a schedule: {status}")
+            trial += 1
+
+    def count_checkpoints(self):
+        """In the WAL mode, the database file is modified only by checkpoints."""
+        database = self.root / "recording" / "mirakc.sqlite3"
+        modified = database.stat().st_mtime_ns
+        count = 0
+        while not self.stop.wait(0.05):
+            current = database.stat().st_mtime_ns
+            if current != modified:
+                modified = current
+                count += 1
+        self.add("whole_run", "database_file_updates", count, "count")
+
     def remove_records(self, record_ids):
         client = Client(self.args.port)
         for trial, record_id in enumerate(record_ids):
@@ -183,6 +219,21 @@ class Load:
         self.stop.set()
         for thread in self.threads:
             thread.join(timeout=60)
+
+
+def spare_programs(client, cycles):
+    """Programs far in the future which are neither scheduled nor going to be recorded."""
+    scheduled = {s["program"]["id"] for s in client.get_json("/api/recording/schedules")}
+    used = scheduled.union(*cycles)
+    soon = time.time() * 1000 + 3 * 3_600_000
+    spare = [
+        p["id"]
+        for p in client.get_json("/api/programs")
+        if p["startAt"] > soon and p["id"] not in used
+    ]
+    if not spare:
+        raise RuntimeError("no program to write schedules of")
+    return spare[:100]
 
 
 def choose_programs(client, channels, concurrent, cycles):
@@ -332,6 +383,10 @@ def recording_run(args, root, results, run_index):
 
         if args.api_interval > 0:
             load.start(load.api)
+        if args.write_interval > 0:
+            load.start(load.write_schedules, spare_programs(client, cycles))
+        if args.storage == "sqlite":
+            load.start(load.count_checkpoints)
         for n in range(args.streams):
             # From the last channel, so that the viewers need their own tuners if possible.
             load.start(load.live_stream, channels[-1 - n % len(channels)])
@@ -411,6 +466,10 @@ def parse_args(argv=None):
     parser.add_argument("--epg-update-secs", type=int, default=10, help="0: no EPG update")
     parser.add_argument("--remove-per-cycle", type=int, default=10, help="old records removed")
     parser.add_argument(
+        "--write-interval", type=float, default=0,
+        help="add and remove a schedule every this seconds; 0: no write load",
+    )
+    parser.add_argument(
         "--drop-every", type=int, default=0,
         help="let the tuner drop packets, in order to check that the loss is detected",
     )
@@ -457,6 +516,7 @@ def main():
             key: getattr(args, key)
             for key in (
                 "runs", "cycles", "concurrent", "duration", "baseline_secs", "rate", "streams", "api_interval",
+                "write_interval",
                 "epg_update_secs", "remove_per_cycle", "drop_every", "max_tail_loss_ms",
             )
         }
