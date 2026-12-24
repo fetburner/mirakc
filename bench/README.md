@@ -90,6 +90,30 @@ $ sudo python3 bench/baseline.py
 - `env.json` に、CPU、メモリ、カーネル、ディスクの情報が入る。
 - 作業用のファイルは `bench/.work/` に置く。終わったら消してよい（`git worktree prune` も行う）。
 
+## A / A' / B の比較（実機）
+
+ベースラインと同じ x86_64 の実機で、[#31](https://github.com/fetburner/mirakc/issues/31) の計測を
+まとめて実行する。ベースラインの計測が終わってから始める（同じポートを使う）。
+
+```console
+$ sudo python3 bench/compare.py
+```
+
+- 要るものはベースラインと同じ。
+- 測るバイナリの commit は `compare.py` に固定してある。
+- 最初に B だけで設定を比べる（journal mode が WAL / `full` と rollback journal / `extra`、
+  page cache が 1 / 4 / 16 MiB）。record 10,000 件で、録画中に予約の追加と削除を繰り返して
+  checkpoint を重ねる。
+- 続けて A、A'、B（WAL）、B（rollback journal）を順に、5 回繰り返す。record 10,000 件と
+  100 件、メモリの制限なしと 256 MiB で測る。設定の計測とは別の実行なので、設定を選んだ後で
+  測り直す必要はない。
+- 終わった計測は飛ばすので、中断して再実行できる。1 周目が終われば、ばらつきを除いた比較が
+  できる。
+- 全体で 16 時間前後かかる見込み（ベースラインの 4〜5 倍）。`--rounds 3` で短くできるが、
+  [評価計画](../docs/sqlite-evaluation.md) は 5 回を求めている。
+- `--list` で、計測の一覧と終わったかどうかを表示する。
+- 結果は `bench/results/31/`。終了時に表示される手順で commit して push する。
+
 ## ハーネス
 
 mirakc のバイナリのパスを受け取り、起動、API の負荷、計測、集計を行う。コマンドライン、設定
@@ -160,6 +184,7 @@ $ python3 bench/harness/recording.py --binary target/release/mirakc --label A \
 | `--api-interval` | 0.1 | API 要求の間隔（秒） |
 | `--epg-update-secs` | 10 | EPG の収集の間隔。EIT を 2 通りで交互に返す |
 | `--remove-per-cycle` | 10 | 録画のたびに削除する fixture の record の件数（前の回の録画も消す） |
+| `--write-interval` | 0 | 指定した秒数ごとに予約を追加して削除する（0 なら行わない）。WAL の checkpoint を録画に重ねる |
 
 性能とは別に、次のどれかがあれば不合格にして終了コード 1 を返し、`summary.md` の
 `Recording integrity` に列挙する。
@@ -174,6 +199,7 @@ $ python3 bench/harness/recording.py --binary target/release/mirakc --label A \
 | metric | 内容 |
 |--------|------|
 | `lost_packets`、`repeated_packets`、`garbage_bytes`、`tuner_changes` | content の欠落と混入 |
+| `database_file_updates` | B だけ。録画の間に DB のファイルの更新を観測した回数。WAL では checkpoint の回数の目安 |
 | `truncated_bytes` | content の末尾の切れた packet。停止はバイトの境目を問わないので、不合格にしない |
 | `start_delay` | 録画の開始要求から、content の最初の packet の生成まで |
 | `stop_delay` | 停止要求から、content の最後の packet の生成まで（負なら末尾が入っていない） |
