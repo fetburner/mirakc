@@ -405,15 +405,22 @@ impl<T, E, O> RecordingManager<T, E, O> {
         if !self.config.recording.is_records_api_enabled() {
             return statuses;
         }
-        let records_dir = self.config.recording.records_dir.as_ref().unwrap();
+        // `check_records()` reports broken records.
+        let records = scan_records(&self.config, |record_path, result| {
+            result
+                .ok()
+                .map(|(record, _)| (record_path.to_owned(), record))
+        })
+        .await;
+        let records = match records {
+            Ok(records) => records,
+            Err(err) => {
+                tracing::error!(?err, "Failed to load records");
+                return statuses;
+            }
+        };
 
-        for record_path in glob_records(records_dir) {
-            // `check_records()` reports broken records.
-            let mut record = match load_record(&self.config, &record_path).await {
-                Ok((record, _)) => record,
-                Err(_) => continue,
-            };
-
+        for (record_path, mut record) in records {
             if matches!(record.recording_status, RecordingStatus::Recording) {
                 tracing::warn!(?record_path, "Recording was interrupted, mark as failed");
                 // The last modification of the content is the best guess of when it stopped.
@@ -640,32 +647,47 @@ impl<T, E, O> RecordingManager<T, E, O> {
     // Returns requests for the records whose SHA-256 has not yet been calculated.
     async fn check_records(&self) -> Vec<CalculateSha256> {
         debug_assert!(self.config.recording.is_records_api_enabled());
-        let records_dir = self.config.recording.records_dir.as_ref().unwrap();
-        let mut requests = vec![];
+        const MSG: &str = "Failed to load, maybe broken";
 
-        for record_path in glob_records(records_dir) {
-            match load_record(&self.config, &record_path).await {
-                Ok((record, _)) if record.content_sha256.is_some() => {
-                    // The content SHA-256 has already been calculated.
-                }
-                Ok((record, Some(_))) => {
-                    // The content file exists, but its SHA-256 has not yet been calculated.
-                    let content_path = make_content_path(&self.config, &record).unwrap();
-                    requests.push(CalculateSha256 {
-                        record_id: record.id.clone(),
-                        content_path,
-                    });
-                }
-                Ok((_record, None)) => {
-                    // No content file, nothing to do.
-                }
-                Err(err) => {
-                    // The record has been broken.
-                    const MSG: &str = "Failed to load, maybe broken";
-                    tracing::error!(?record_path, ?err, MSG);
-                    let record_id = RecordId::from_record_path(&record_path);
-                    self.emit_record_broken(record_id, MSG).await;
-                }
+        let config = self.config.clone();
+        // `Err` is the ID of a broken record.
+        let results = scan_records(&self.config, move |record_path, result| match result {
+            Ok((record, _)) if record.content_sha256.is_some() => {
+                // The content SHA-256 has already been calculated.
+                None
+            }
+            Ok((record, Some(_))) => {
+                // The content file exists, but its SHA-256 has not yet been calculated.
+                let content_path = make_content_path(&config, &record).unwrap();
+                Some(Ok(CalculateSha256 {
+                    record_id: record.id,
+                    content_path,
+                }))
+            }
+            Ok((_record, None)) => {
+                // No content file, nothing to do.
+                None
+            }
+            Err(err) => {
+                // The record has been broken.
+                tracing::error!(?record_path, ?err, MSG);
+                Some(Err(RecordId::from_record_path(record_path)))
+            }
+        })
+        .await;
+        let results = match results {
+            Ok(results) => results,
+            Err(err) => {
+                tracing::error!(?err, "Failed to check records");
+                return vec![];
+            }
+        };
+
+        let mut requests = vec![];
+        for result in results {
+            match result {
+                Ok(request) => requests.push(request),
+                Err(record_id) => self.emit_record_broken(record_id, MSG).await,
             }
         }
 
@@ -1937,20 +1959,18 @@ where
 
 impl<T, E, O> RecordingManager<T, E, O> {
     async fn query_records(&self) -> Result<Vec<(Record, Option<u64>)>, Error> {
-        let records_dir = match self.config.recording.records_dir.as_ref() {
-            Some(records_dir) => records_dir,
-            None => return Err(Error::WrongConfig("config.recording.records-dir")),
-        };
-
-        let mut records = vec![];
-        for record_path in glob_records(records_dir) {
-            match load_record(&self.config, &record_path).await {
-                Ok(tuple) => records.push(tuple),
-                Err(err) => tracing::warn!(?record_path, ?err, "Failed to load, skip"),
-            }
+        if self.config.recording.records_dir.is_none() {
+            return Err(Error::WrongConfig("config.recording.records-dir"));
         }
 
-        Ok(records)
+        scan_records(&self.config, |record_path, result| match result {
+            Ok(tuple) => Some(tuple),
+            Err(err) => {
+                tracing::warn!(?record_path, ?err, "Failed to load, skip");
+                None
+            }
+        })
+        .await
     }
 }
 
@@ -3665,16 +3685,42 @@ fn make_log_path_from_content_path(content_path: &Path) -> PathBuf {
 
 async fn load_record(config: &Config, record_path: &Path) -> Result<(Record, Option<u64>), Error> {
     let data = tokio::fs::read(record_path).await?;
-    let record: Record = serde_json::from_slice(&data)?;
+    parse_record(config, &data)
+}
+
+fn parse_record(config: &Config, data: &[u8]) -> Result<(Record, Option<u64>), Error> {
+    let record: Record = serde_json::from_slice(data)?;
     let content_path = make_content_path(config, &record).unwrap();
-    let size = content_path.is_file().then(|| {
-        content_path
-            .metadata()
-            .ok()
-            .map(|metadata| metadata.len())
-            .unwrap_or(0)
-    });
+    let size = content_path
+        .metadata()
+        .ok()
+        .filter(|metadata| metadata.is_file())
+        .map(|metadata| metadata.len());
     Ok((record, size))
+}
+
+/// Loads all the records and collects what `f` returns.
+///
+/// The whole scan runs on a blocking thread.  Reading the files one by one with `tokio::fs` costs a
+/// round trip between threads for each file, which dominates the time when there are many records.
+async fn scan_records<T, F>(config: &Arc<Config>, mut f: F) -> Result<Vec<T>, Error>
+where
+    T: Send + 'static,
+    F: FnMut(&Path, Result<(Record, Option<u64>), Error>) -> Option<T> + Send + 'static,
+{
+    let config = config.clone();
+    let task = tokio::task::spawn_blocking(move || {
+        let records_dir = config.recording.records_dir.as_ref().unwrap();
+        glob_records(records_dir)
+            .filter_map(|record_path| {
+                let result = std::fs::read(&record_path)
+                    .map_err(Error::from)
+                    .and_then(|data| parse_record(&config, &data));
+                f(&record_path, result)
+            })
+            .collect()
+    });
+    task.await.map_err(|err| std::io::Error::other(err).into())
 }
 
 fn glob_records(records_dir: &Path) -> impl Iterator<Item = PathBuf> {
