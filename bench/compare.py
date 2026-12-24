@@ -75,7 +75,7 @@ def selections():
         yield ("x86_64-select-rec", "recording.py", configuration, LARGE + ONE_RUN + WRITES)
 
 
-def comparisons(rounds):
+def comparisons(numbers):
     """In turn, so that the configurations which are compared are measured close in time."""
     per_round = []
     for suffix, limit in (("", []), ("-mem256m", MEMORY_LIMIT)):
@@ -83,7 +83,7 @@ def comparisons(rounds):
         per_round.append((f"x86_64-large-rec{suffix}", "recording.py", LARGE + limit + ONE_RUN))
         per_round.append((f"x86_64-small{suffix}", "run.py", SMALL + limit + ONE_RUN + ["--cold"]))
     per_round.append(("x86_64-large-rec-writes", "recording.py", LARGE + ONE_RUN + WRITES))
-    for number in range(1, rounds + 1):
+    for number in numbers:
         for env_name, script, arguments in per_round:
             for configuration in CONFIGURATIONS:
                 yield f"{env_name}-r{number}", script, configuration, arguments
@@ -92,9 +92,14 @@ def comparisons(rounds):
                 yield "x86_64-syscalls", "run.py", configuration, LARGE + SYSCALLS
 
 
-def measurements(rounds):
-    yield from selections()
-    yield from comparisons(rounds)
+def measurements(rounds, part=None):
+    """All the measurements, or those of a part: `select` or `round-<N>`."""
+    if part in (None, "select"):
+        yield from selections()
+    if part is None:
+        yield from comparisons(range(1, rounds + 1))
+    elif part != "select":
+        yield from comparisons([int(part.removeprefix("round-"))])
 
 
 def is_done(label, env_name):
@@ -163,7 +168,7 @@ def measure(args, binaries, build_info):
     failed = []
     broken = []
     base_times = {}
-    for env_name, script, (label, name, settings), arguments in measurements(args.rounds):
+    for env_name, script, (label, name, settings), arguments in measurements(args.rounds, args.part):
         arguments = baseline.without_skipped(args, arguments)
         if arguments is None:
             continue
@@ -187,11 +192,21 @@ def measure(args, binaries, build_info):
         print("\nwarning: these measurements failed; run again to retry them:", *failed, sep="\n  ")
 
 
+def part_name(text):
+    if text == "select" or (text.startswith("round-") and text[6:].isdigit()):
+        return text
+    raise argparse.ArgumentTypeError("`select` or `round-<N>`")
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
         "--rounds", type=int, default=5,
         help="of the comparison; the plan needs 5, and a result of fewer rounds can be extended",
+    )
+    parser.add_argument(
+        "--part", type=part_name,
+        help="`select` or `round-<N>`, in order to divide the measurements among jobs",
     )
     parser.add_argument("--list", action="store_true", help="list the measurements and exit")
     baseline.add_skip_arguments(parser)
@@ -201,7 +216,7 @@ def parse_args(argv=None):
 def main():
     args = parse_args()
     if args.list:
-        for env_name, script, (label, _, _), arguments in measurements(args.rounds):
+        for env_name, script, (label, _, _), arguments in measurements(args.rounds, args.part):
             arguments = baseline.without_skipped(args, arguments)
             if arguments is None:
                 continue

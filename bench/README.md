@@ -114,6 +114,15 @@ $ sudo python3 bench/compare.py
 - `--list` で、計測の一覧と終わったかどうかを表示する。
 - 結果は `bench/results/31/`。終了時に表示される手順で commit して push する。
 
+### GitHub Actions で実行する
+
+`bench/run-` で始まるブランチに push すると、`.github/workflows/bench-compare.yml` が、設定の計測と
+比較の各回を別々の job で実行する。job の中では A、A'、B を同じ runner で交互に測る。job ごとに
+runner が違うので、構成の比較は同じ job の中の値で行う。
+
+終わった job は、結果を `bench/results-31/<run ID>-<part>` ブランチに push する。job の一部だけを
+実行するには `--part select` や `--part round-2` を使う。
+
 ### コンテナで実行する
 
 NAS などのコンテナの中では、`sudo` を使わずに root で実行する（`baseline.py` も同じ）。
