@@ -1,0 +1,5 @@
+{"scenario": "records_list (before recording)", "metric": "latency", "value": 110.25216799953341, "unit": "ms", "run": 0, "trial": 0}
+{"scenario": "record_by_id (before recording)", "metric": "latency", "value": 2.662783999767271, "unit": "ms", "run": 0, "trial": 0}
+{"scenario": "programs_by_service (before recording)", "metric": "latency", "value": 1.2111440000808216, "unit": "ms", "run": 0, "trial": 0}
+{"scenario": "records_list (before recording)", "metric": "latency", "value": 120.27186900013476, "unit": "ms", "run": 0, "trial": 1}
+{"scenario": "whole_run", "metric": "database_file_updates", "value": 0, "unit": "count", "run": 0, "trial": 0}
