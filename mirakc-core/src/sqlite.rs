@@ -138,7 +138,12 @@ impl Database {
             .run(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let value = f(&tx)?;
-                tx.commit()?;
+                if let Err(err) = tx.commit() {
+                    if let Err(err) = overwrite_failed_commit(conn) {
+                        tracing::warn!(%err, "Failed to overwrite a failed commit");
+                    }
+                    return Err(err.into());
+                }
                 Ok(value)
             })
             .await
@@ -166,6 +171,16 @@ impl Database {
         self.inner.reader.shutdown().await;
         self.inner.writer.shutdown().await;
     }
+}
+
+/// In the WAL mode, a commit which fails in `fdatasync()` leaves its frames in the WAL.  They
+/// are ignored while the database is open, but the recovery after a crash would apply them.
+///
+/// Writing anything overwrites them, even if this write fails in `fdatasync()` too.  A crash
+/// before this still brings the failed commit back.
+fn overwrite_failed_commit(conn: &Connection) -> rusqlite::Result<()> {
+    // Writes the first page, without changing anything.
+    conn.pragma_update(None, "user_version", schema::VERSION)
 }
 
 fn set_journal_mode(conn: &Connection, mode: SqliteJournalMode) -> Result<()> {

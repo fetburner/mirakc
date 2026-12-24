@@ -185,6 +185,27 @@ $ python3 bench/harness/recording.py --binary target/release/mirakc --label A \
 $ python3 -m unittest discover -s bench/harness
 ```
 
+## B の実行
+
+`run.py`、`recording.py`、`faults.py` で B を対象にするときは `--storage sqlite` を付ける。設定を
+比べるときは、config の `sqlite` の値を `--sqlite` で指定できる。
+
+```console
+$ python3 bench/harness/run.py --binary target/release/mirakc --label B --storage sqlite
+$ python3 bench/harness/faults.py --binary target/release/mirakc --label B --storage sqlite \
+    --sqlite journal-mode=delete --sqlite synchronous=extra
+```
+
+- `run.py` と `recording.py` は、計測の前に一度起動して fixture の JSON を DB に取り込み、JSON を
+  削除する。取り込みの間は content を別の場所に移し、SHA-256 が先に計算されないようにする。
+- `faults.py` は、JSON のファイルの代わりに DB のファイル（`mirakc.sqlite3` と `-wal`、
+  `-journal`）の操作を失敗させる。`rename-*` は対象がないので「対象外」にする。
+- `faults.py` の強制終了の位置の名前は構成で共通にする。B では `before-write` は DB への
+  `write` の直前、`before-rename` は `fdatasync` の直前、`after-rename` は `fdatasync` の後で
+  応答の前である。
+- B は、保存に失敗した後の再起動を `SIGKILL` で行う。正常終了では、失敗した commit が戻る
+  かどうかを調べられない。
+
 ## 障害注入と契約検査
 
 `bench/harness/faults.py` は、保存の失敗とプロセスの強制終了を `strace` で注入し、
@@ -225,6 +246,7 @@ $ python3 bench/harness/faults.py --binary target/release/mirakc --label A \
 | `sha256-save/*`、`sha256-kill` | SHA-256 の反映 |
 | `epg-save/*`、`epg-save-kill/*`、`eit-garbage` | EPG の保存の失敗と強制終了、乱れた EIT |
 | `corrupt-schedules` | 読めない予約のファイルを上書きしない |
+| `database/*` | B だけ。WAL が残った状態での起動、終了時の checkpoint 中の強制終了、壊れた DB |
 | `sqlite-example/*` | 同じ注入方法が SQLite を使うプロセスにも使えることの小さな例（Python の `sqlite3`） |
 
 注入の方法（`inject.py`）は次のとおり。

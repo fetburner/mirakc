@@ -104,6 +104,12 @@ sqlite:
 「電源断の扱い」の条件を満たさない組み合わせ（`wal` の `normal`、`delete` の `normal` / `full`）
 では警告を出す。
 
+WAL では、`fdatasync` で失敗した commit の frame が WAL に残る。DB を開いている間は無視されるが、
+その直後にプロセスが終了すると、次の起動の recovery で反映される。失敗を返した削除や録画開始が
+戻るので、commit に失敗したら何も変えない書き込みを行い、残った frame を上書きする。上書きの前に
+終了した場合は戻る。commit の成否がわからない失敗の扱い（「共通の前提」）に当たる。rollback
+journal ではこの問題は起きない。
+
 DB はローカルの filesystem に置く。WAL はネットワーク filesystem では使えず
 （[WAL](https://www.sqlite.org/wal.html)）、rollback journal でも NFS などのファイルロックが正しく
 働かないと DB が壊れる（[SQLite Over a Network](https://www.sqlite.org/useovernet.html)）。

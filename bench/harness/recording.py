@@ -422,6 +422,7 @@ def parse_args(argv=None):
     parser.add_argument("--timeout", type=float, default=60.0)
     parser.add_argument("--port", type=int, default=40772)
     parser.add_argument("--workdir")
+    run.add_storage_arguments(parser)
     args = parser.parse_args(argv)
     if args.smoke:
         for key, value in SMOKE.items():
