@@ -2024,6 +2024,38 @@ async fn test_record_is_kept_if_removal_cannot_be_saved() {
 }
 
 #[test(tokio::test)]
+async fn test_query_records_reflects_external_changes() {
+    let temp_dir = TempDir::new().unwrap();
+    let config = config_for_test(temp_dir.path());
+
+    let record = record!(finished: "1");
+    insert_record(&config, &record).await;
+    insert_broken_record(&config, "2").await;
+    let content_path = make_content_path(&config, &record).unwrap();
+    assert!(file_util::save_data(b"0123456789", &content_path));
+
+    let mut manager = recording_manager!(config.clone());
+    let sizes = |records: Vec<(Record, Option<u64>)>| {
+        records
+            .into_iter()
+            .map(|(record, size)| (record.id.value().to_string(), size))
+            .collect::<Vec<_>>()
+    };
+
+    let records = manager.query_records().await.unwrap();
+    assert_eq!(sizes(records), [("1".to_string(), Some(10))]);
+
+    // Changes made to the content by others are seen by the next request.
+    std::fs::write(&content_path, b"012").unwrap();
+    let records = manager.query_records().await.unwrap();
+    assert_eq!(sizes(records), [("1".to_string(), Some(3))]);
+
+    std::fs::remove_file(&content_path).unwrap();
+    let records = manager.query_records().await.unwrap();
+    assert_eq!(sizes(records), [("1".to_string(), None)]);
+}
+
+#[test(tokio::test)]
 async fn test_open_content() {
     let temp_dir = TempDir::new().unwrap();
     let config = config_for_test(temp_dir.path());
