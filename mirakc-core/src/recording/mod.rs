@@ -465,15 +465,14 @@ impl<T, E, O> RecordingManager<T, E, O> {
 
     // Broken records are returned as errors with their IDs.
     async fn load_records(&mut self) -> Result<Vec<(RecordId, serde_json::Result<Record>)>, Error> {
-        let rows = self
+        let records = self
             .store
-            .records(&self.config)
+            .scan_records(&self.config, |id, data| {
+                Some((RecordId::from(id), serde_json::from_str(data)))
+            })
             .await
             .map_err(std::io::Error::other)?;
-        Ok(rows
-            .into_iter()
-            .map(|(id, data)| (RecordId::from(id), serde_json::from_str(&data)))
-            .collect())
+        Ok(records)
     }
 
     // Update record aggressively.
@@ -1890,16 +1889,25 @@ impl<T, E, O> RecordingManager<T, E, O> {
             return Err(Error::WrongConfig("config.recording.records-dir"));
         }
 
-        let mut records = vec![];
-        for (record_id, record) in self.load_records().await? {
-            match record {
-                Ok(record) => {
-                    let size = content_size(&self.config, &record);
-                    records.push((record, size));
-                }
-                Err(err) => tracing::warn!(%record_id, %err, "Failed to load, skip"),
-            }
-        }
+        // Each record is made into an item of the response as it's read.  See `scan_records`.
+        let config = self.config.clone();
+        let records = self
+            .store
+            .scan_records(
+                &self.config,
+                move |record_id, data| match serde_json::from_str::<Record>(data) {
+                    Ok(record) => {
+                        let size = content_size(&config, &record);
+                        Some((record, size))
+                    }
+                    Err(err) => {
+                        tracing::warn!(%record_id, %err, "Failed to load, skip");
+                        None
+                    }
+                },
+            )
+            .await
+            .map_err(std::io::Error::other)?;
 
         Ok(records)
     }
