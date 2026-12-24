@@ -1,0 +1,127 @@
+{"scenario": "records_list (before recording)", "metric": "latency", "value": 614.9526949993742, "unit": "ms", "run": 0, "trial": 0}
+{"scenario": "record_by_id (before recording)", "metric": "latency", "value": 1.916885999889928, "unit": "ms", "run": 0, "trial": 0}
+{"scenario": "programs_by_service (before recording)", "metric": "latency", "value": 2.125459001035779, "unit": "ms", "run": 0, "trial": 0}
+{"scenario": "records_list (before recording)", "metric": "latency", "value": 583.2085809997807, "unit": "ms", "run": 0, "trial": 1}
+{"scenario": "record_by_id (before recording)", "metric": "latency", "value": 1.7549200001667487, "unit": "ms", "run": 0, "trial": 1}
+{"scenario": "programs_by_service (before recording)", "metric": "latency", "value": 1.1439820009400137, "unit": "ms", "run": 0, "trial": 1}
+{"scenario": "records_list (before recording)", "metric": "latency", "value": 571.3502849994256, "unit": "ms", "run": 0, "trial": 2}
+{"scenario": "record_by_id (before recording)", "metric": "latency", "value": 11.851048000607989, "unit": "ms", "run": 0, "trial": 2}
+{"scenario": "programs_by_service (before recording)", "metric": "latency", "value": 1.669188999585458, "unit": "ms", "run": 0, "trial": 2}
+{"scenario": "records_list (before recording)", "metric": "latency", "value": 691.1513630002446, "unit": "ms", "run": 0, "trial": 3}
+{"scenario": "record_by_id (before recording)", "metric": "latency", "value": 2.6617160001478624, "unit": "ms", "run": 0, "trial": 3}
+{"scenario": "programs_by_service (before recording)", "metric": "latency", "value": 2.012315000683884, "unit": "ms", "run": 0, "trial": 3}
+{"scenario": "records_list (before recording)", "metric": "latency", "value": 572.5550419992942, "unit": "ms", "run": 0, "trial": 4}
+{"scenario": "record_by_id (before recording)", "metric": "latency", "value": 3.549484999894048, "unit": "ms", "run": 0, "trial": 4}
+{"scenario": "programs_by_service (before recording)", "metric": "latency", "value": 1.463962998968782, "unit": "ms", "run": 0, "trial": 4}
+{"scenario": "records_list (before recording)", "metric": "latency", "value": 577.1673569997802, "unit": "ms", "run": 0, "trial": 5}
+{"scenario": "record_by_id (before recording)", "metric": "latency", "value": 3.008887999385479, "unit": "ms", "run": 0, "trial": 5}
+{"scenario": "programs_by_service (before recording)", "metric": "latency", "value": 1.9749940001929644, "unit": "ms", "run": 0, "trial": 5}
+{"scenario": "records_list (before recording)", "metric": "latency", "value": 574.1420759986795, "unit": "ms", "run": 0, "trial": 6}
+{"scenario": "record_by_id (before recording)", "metric": "latency", "value": 2.2659909991489258, "unit": "ms", "run": 0, "trial": 6}
+{"scenario": "programs_by_service (before recording)", "metric": "latency", "value": 1.4553370001522126, "unit": "ms", "run": 0, "trial": 6}
+{"scenario": "records_list (before recording)", "metric": "latency", "value": 590.5220719996578, "unit": "ms", "run": 0, "trial": 7}
+{"scenario": "record_by_id (before recording)", "metric": "latency", "value": 4.157748000579886, "unit": "ms", "run": 0, "trial": 7}
+{"scenario": "programs_by_service (before recording)", "metric": "latency", "value": 1.3009960002818843, "unit": "ms", "run": 0, "trial": 7}
+{"scenario": "records_list (before recording)", "metric": "latency", "value": 578.8313560005918, "unit": "ms", "run": 0, "trial": 8}
+{"scenario": "record_by_id (before recording)", "metric": "latency", "value": 2.015080001001479, "unit": "ms", "run": 0, "trial": 8}
+{"scenario": "programs_by_service (before recording)", "metric": "latency", "value": 1.434957999663311, "unit": "ms", "run": 0, "trial": 8}
+{"scenario": "records_list (before recording)", "metric": "latency", "value": 601.43742100081, "unit": "ms", "run": 0, "trial": 9}
+{"scenario": "record_by_id (before recording)", "metric": "latency", "value": 2.3182200002338504, "unit": "ms", "run": 0, "trial": 9}
+{"scenario": "programs_by_service (before recording)", "metric": "latency", "value": 1.3180990008549998, "unit": "ms", "run": 0, "trial": 9}
+{"scenario": "records_list (before recording)", "metric": "latency", "value": 580.5517229982797, "unit": "ms", "run": 0, "trial": 10}
+{"scenario": "record_by_id (before recording)", "metric": "latency", "value": 2.186992000133614, "unit": "ms", "run": 0, "trial": 10}
+{"scenario": "programs_by_service (before recording)", "metric": "latency", "value": 1.5599150010530138, "unit": "ms", "run": 0, "trial": 10}
+{"scenario": "records_list (before recording)", "metric": "latency", "value": 585.0186620009481, "unit": "ms", "run": 0, "trial": 11}
+{"scenario": "record_by_id (before recording)", "metric": "latency", "value": 3.002329000082682, "unit": "ms", "run": 0, "trial": 11}
+{"scenario": "programs_by_service (before recording)", "metric": "latency", "value": 1.7900189995998517, "unit": "ms", "run": 0, "trial": 11}
+{"scenario": "records_list (before recording)", "metric": "latency", "value": 568.6328900010267, "unit": "ms", "run": 0, "trial": 12}
+{"scenario": "record_by_id (before recording)", "metric": "latency", "value": 3.463446999376174, "unit": "ms", "run": 0, "trial": 12}
+{"scenario": "programs_by_service (before recording)", "metric": "latency", "value": 1.4054049988772022, "unit": "ms", "run": 0, "trial": 12}
+{"scenario": "records_list (before recording)", "metric": "latency", "value": 575.8061380001891, "unit": "ms", "run": 0, "trial": 13}
+{"scenario": "record_by_id (before recording)", "metric": "latency", "value": 1.9803959985438269, "unit": "ms", "run": 0, "trial": 13}
+{"scenario": "programs_by_service (before recording)", "metric": "latency", "value": 1.3407530004769797, "unit": "ms", "run": 0, "trial": 13}
+{"scenario": "records_list (before recording)", "metric": "latency", "value": 586.8064360001881, "unit": "ms", "run": 0, "trial": 14}
+{"scenario": "record_by_id (before recording)", "metric": "latency", "value": 12.351699000646477, "unit": "ms", "run": 0, "trial": 14}
+{"scenario": "programs_by_service (before recording)", "metric": "latency", "value": 2.422558000034769, "unit": "ms", "run": 0, "trial": 14}
+{"scenario": "records_list (before recording)", "metric": "latency", "value": 645.6352879995393, "unit": "ms", "run": 0, "trial": 15}
+{"scenario": "record_by_id (before recording)", "metric": "latency", "value": 2.8520560008473694, "unit": "ms", "run": 0, "trial": 15}
+{"scenario": "programs_by_service (before recording)", "metric": "latency", "value": 2.4138520002452424, "unit": "ms", "run": 0, "trial": 15}
+{"scenario": "records_list (before recording)", "metric": "latency", "value": 577.1157879989914, "unit": "ms", "run": 0, "trial": 16}
+{"scenario": "record_by_id (before recording)", "metric": "latency", "value": 3.384869000001345, "unit": "ms", "run": 0, "trial": 16}
+{"scenario": "programs_by_service (before recording)", "metric": "latency", "value": 1.2636880001082318, "unit": "ms", "run": 0, "trial": 16}
+{"scenario": "records_list (before recording)", "metric": "latency", "value": 575.7302919992071, "unit": "ms", "run": 0, "trial": 17}
+{"scenario": "record_by_id (before recording)", "metric": "latency", "value": 3.6449990002438426, "unit": "ms", "run": 0, "trial": 17}
+{"scenario": "programs_by_service (before recording)", "metric": "latency", "value": 1.1641900000540772, "unit": "ms", "run": 0, "trial": 17}
+{"scenario": "records_list (before recording)", "metric": "latency", "value": 578.3607040011702, "unit": "ms", "run": 0, "trial": 18}
+{"scenario": "record_by_id (before recording)", "metric": "latency", "value": 2.9376750007941155, "unit": "ms", "run": 0, "trial": 18}
+{"scenario": "programs_by_service (before recording)", "metric": "latency", "value": 1.4283380005508661, "unit": "ms", "run": 0, "trial": 18}
+{"scenario": "records_list (before recording)", "metric": "latency", "value": 580.1684259986359, "unit": "ms", "run": 0, "trial": 19}
+{"scenario": "record_by_id (before recording)", "metric": "latency", "value": 3.761955000300077, "unit": "ms", "run": 0, "trial": 19}
+{"scenario": "programs_by_service (before recording)", "metric": "latency", "value": 1.7359670000587357, "unit": "ms", "run": 0, "trial": 19}
+{"scenario": "records_list (before recording)", "metric": "latency", "value": 574.7942870002589, "unit": "ms", "run": 0, "trial": 20}
+{"scenario": "record_by_id (before recording)", "metric": "latency", "value": 3.032612999959383, "unit": "ms", "run": 0, "trial": 20}
+{"scenario": "programs_by_service (before recording)", "metric": "latency", "value": 1.4564989996870281, "unit": "ms", "run": 0, "trial": 20}
+{"scenario": "records_list (before recording)", "metric": "latency", "value": 574.7486399995978, "unit": "ms", "run": 0, "trial": 21}
+{"scenario": "record_by_id (before recording)", "metric": "latency", "value": 3.7530350000452017, "unit": "ms", "run": 0, "trial": 21}
+{"scenario": "programs_by_service (before recording)", "metric": "latency", "value": 1.2929320000694133, "unit": "ms", "run": 0, "trial": 21}
+{"scenario": "records_list (before recording)", "metric": "latency", "value": 567.8818429987587, "unit": "ms", "run": 0, "trial": 22}
+{"scenario": "record_by_id (before recording)", "metric": "latency", "value": 3.8099880002846476, "unit": "ms", "run": 0, "trial": 22}
+{"scenario": "programs_by_service (before recording)", "metric": "latency", "value": 1.2034629999106983, "unit": "ms", "run": 0, "trial": 22}
+{"scenario": "records_list (before recording)", "metric": "latency", "value": 575.1726380003674, "unit": "ms", "run": 0, "trial": 23}
+{"scenario": "record_by_id (before recording)", "metric": "latency", "value": 3.1318930014094803, "unit": "ms", "run": 0, "trial": 23}
+{"scenario": "programs_by_service (before recording)", "metric": "latency", "value": 1.7800810001062928, "unit": "ms", "run": 0, "trial": 23}
+{"scenario": "records_list (before recording)", "metric": "latency", "value": 587.6193249987409, "unit": "ms", "run": 0, "trial": 24}
+{"scenario": "record_by_id (before recording)", "metric": "latency", "value": 3.615488001742051, "unit": "ms", "run": 0, "trial": 24}
+{"scenario": "programs_by_service (before recording)", "metric": "latency", "value": 1.6241850007645553, "unit": "ms", "run": 0, "trial": 24}
+{"scenario": "records_list (before recording)", "metric": "latency", "value": 576.7773559982743, "unit": "ms", "run": 0, "trial": 25}
+{"scenario": "record_by_id (before recording)", "metric": "latency", "value": 3.5918540015700273, "unit": "ms", "run": 0, "trial": 25}
+{"scenario": "programs_by_service (before recording)", "metric": "latency", "value": 1.2093139994249213, "unit": "ms", "run": 0, "trial": 25}
+{"scenario": "records_list (before recording)", "metric": "latency", "value": 659.5662159998028, "unit": "ms", "run": 0, "trial": 26}
+{"scenario": "record_by_id (before recording)", "metric": "latency", "value": 4.633005999494344, "unit": "ms", "run": 0, "trial": 26}
+{"scenario": "programs_by_service (before recording)", "metric": "latency", "value": 9.45905499975197, "unit": "ms", "run": 0, "trial": 26}
+{"scenario": "records_list (before recording)", "metric": "latency", "value": 643.6603820002347, "unit": "ms", "run": 0, "trial": 27}
+{"scenario": "record_by_id (before recording)", "metric": "latency", "value": 3.9574080001330003, "unit": "ms", "run": 0, "trial": 27}
+{"scenario": "programs_by_service (before recording)", "metric": "latency", "value": 1.3860560011380585, "unit": "ms", "run": 0, "trial": 27}
+{"scenario": "records_list (before recording)", "metric": "latency", "value": 578.5756559998845, "unit": "ms", "run": 0, "trial": 28}
+{"scenario": "record_by_id (before recording)", "metric": "latency", "value": 3.4221820005768677, "unit": "ms", "run": 0, "trial": 28}
+{"scenario": "programs_by_service (before recording)", "metric": "latency", "value": 1.496615999712958, "unit": "ms", "run": 0, "trial": 28}
+{"scenario": "records_list (before recording)", "metric": "latency", "value": 586.2144850016193, "unit": "ms", "run": 0, "trial": 29}
+{"scenario": "record_by_id (before recording)", "metric": "latency", "value": 1.554119999127579, "unit": "ms", "run": 0, "trial": 29}
+{"scenario": "programs_by_service (before recording)", "metric": "latency", "value": 1.2247150007169694, "unit": "ms", "run": 0, "trial": 29}
+{"scenario": "records_list (before recording)", "metric": "latency", "value": 590.8168959995237, "unit": "ms", "run": 0, "trial": 30}
+{"scenario": "record_by_id (before recording)", "metric": "latency", "value": 3.720841001268127, "unit": "ms", "run": 0, "trial": 30}
+{"scenario": "programs_by_service (before recording)", "metric": "latency", "value": 1.2759799992636545, "unit": "ms", "run": 0, "trial": 30}
+{"scenario": "records_list (before recording)", "metric": "latency", "value": 577.6082280008268, "unit": "ms", "run": 0, "trial": 31}
+{"scenario": "record_by_id (before recording)", "metric": "latency", "value": 1.173558001028141, "unit": "ms", "run": 0, "trial": 31}
+{"scenario": "programs_by_service (before recording)", "metric": "latency", "value": 2.377454000452417, "unit": "ms", "run": 0, "trial": 31}
+{"scenario": "records_list (before recording)", "metric": "latency", "value": 589.3586220008729, "unit": "ms", "run": 0, "trial": 32}
+{"scenario": "record_by_id (before recording)", "metric": "latency", "value": 3.755376001208788, "unit": "ms", "run": 0, "trial": 32}
+{"scenario": "programs_by_service (before recording)", "metric": "latency", "value": 1.1835559998871759, "unit": "ms", "run": 0, "trial": 32}
+{"scenario": "records_list (before recording)", "metric": "latency", "value": 577.4387349993049, "unit": "ms", "run": 0, "trial": 33}
+{"scenario": "record_by_id (before recording)", "metric": "latency", "value": 3.4945190000144066, "unit": "ms", "run": 0, "trial": 33}
+{"scenario": "programs_by_service (before recording)", "metric": "latency", "value": 1.4504089995170943, "unit": "ms", "run": 0, "trial": 33}
+{"scenario": "records_list (before recording)", "metric": "latency", "value": 585.6787989996519, "unit": "ms", "run": 0, "trial": 34}
+{"scenario": "record_by_id (before recording)", "metric": "latency", "value": 1.958564998858492, "unit": "ms", "run": 0, "trial": 34}
+{"scenario": "programs_by_service (before recording)", "metric": "latency", "value": 1.9906750003428897, "unit": "ms", "run": 0, "trial": 34}
+{"scenario": "record_delete (recording)", "metric": "latency", "value": 211.05494699986593, "unit": "ms", "run": 0, "trial": 0}
+{"scenario": "recording", "metric": "start_request", "value": 218.321293, "unit": "ms", "run": 0, "trial": 0}
+{"scenario": "recording", "metric": "start_request", "value": 8.603637, "unit": "ms", "run": 0, "trial": 0}
+{"scenario": "recording", "metric": "start_request", "value": 21.836285, "unit": "ms", "run": 0, "trial": 0}
+{"scenario": "recording", "metric": "start_request", "value": 18.327787, "unit": "ms", "run": 0, "trial": 0}
+{"scenario": "records_list (recording)", "metric": "latency", "value": 599.9844510006369, "unit": "ms", "run": 0, "trial": 35}
+{"scenario": "record_by_id (recording)", "metric": "latency", "value": 2.83133899938548, "unit": "ms", "run": 0, "trial": 35}
+{"scenario": "record_delete (recording)", "metric": "latency", "value": 25.884657999995397, "unit": "ms", "run": 0, "trial": 1}
+{"scenario": "programs_by_service (recording)", "metric": "latency", "value": 1.9282880002720049, "unit": "ms", "run": 0, "trial": 35}
+{"scenario": "record_delete (recording)", "metric": "latency", "value": 0.9544920012558578, "unit": "ms", "run": 0, "trial": 2}
+{"scenario": "record_delete (recording)", "metric": "latency", "value": 494.5935150008154, "unit": "ms", "run": 0, "trial": 3}
+{"scenario": "records_list (recording)", "metric": "latency", "value": 631.3587999993615, "unit": "ms", "run": 0, "trial": 36}
+{"scenario": "record_delete (recording)", "metric": "latency", "value": 3.8914119995752117, "unit": "ms", "run": 0, "trial": 4}
+{"scenario": "record_by_id (recording)", "metric": "latency", "value": 4.435785000168835, "unit": "ms", "run": 0, "trial": 36}
+{"scenario": "programs_by_service (recording)", "metric": "latency", "value": 1.2701830000878545, "unit": "ms", "run": 0, "trial": 36}
+{"scenario": "record_delete (recording)", "metric": "latency", "value": 0.7856180000089807, "unit": "ms", "run": 0, "trial": 5}
+{"scenario": "record_delete (recording)", "metric": "latency", "value": 603.3890210001118, "unit": "ms", "run": 0, "trial": 6}
+{"scenario": "records_list (recording)", "metric": "latency", "value": 741.1213109990058, "unit": "ms", "run": 0, "trial": 37}
+{"scenario": "record_by_id (recording)", "metric": "latency", "value": 2.1716759983974043, "unit": "ms", "run": 0, "trial": 37}
+{"scenario": "record_delete (recording)", "metric": "latency", "value": 5.207107000387623, "unit": "ms", "run": 0, "trial": 7}
+{"scenario": "programs_by_service (recording)", "metric": "latency", "value": 1.9653340004879283, "unit": "ms", "run": 0, "trial": 37}
+{"scenario": "record_delete (recording)", "metric": "latency", "value": 39.08797499934735, "unit": "ms", "run": 0, "trial": 8}
