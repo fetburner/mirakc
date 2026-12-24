@@ -1882,6 +1882,46 @@ async fn test_purge_keeps_record_if_content_cannot_be_removed() {
 }
 
 #[test(tokio::test)]
+async fn test_query_records_reflects_external_changes() {
+    let temp_dir = TempDir::new().unwrap();
+    let config = config_for_test(temp_dir.path());
+
+    let record = record!(finished: "1");
+    let record_path = make_record_path(&config, &record.id).unwrap();
+    assert!(file_util::save_json(&record, &record_path));
+    let content_path = make_content_path(&config, &record).unwrap();
+    assert!(file_util::save_data(b"0123456789", &content_path));
+    // Neither a broken file nor a directory is listed.
+    let broken_path = make_record_path(&config, &RecordId("2".to_string())).unwrap();
+    assert!(file_util::save_data(b"{", &broken_path));
+    let dir_path = make_record_path(&config, &RecordId("3".to_string())).unwrap();
+    std::fs::create_dir(dir_path).unwrap();
+
+    let manager = recording_manager!(config.clone());
+    let sizes = |records: Vec<(Record, Option<u64>)>| {
+        records
+            .into_iter()
+            .map(|(record, size)| (record.id.value().to_string(), size))
+            .collect::<Vec<_>>()
+    };
+
+    let records = manager.query_records().await.unwrap();
+    assert_eq!(sizes(records), [("1".to_string(), Some(10))]);
+
+    // Changes made by others are seen by the next request.
+    std::fs::write(&content_path, b"012").unwrap();
+    let records = manager.query_records().await.unwrap();
+    assert_eq!(sizes(records), [("1".to_string(), Some(3))]);
+
+    std::fs::remove_file(&content_path).unwrap();
+    let records = manager.query_records().await.unwrap();
+    assert_eq!(sizes(records), [("1".to_string(), None)]);
+
+    std::fs::remove_file(&record_path).unwrap();
+    assert!(manager.query_records().await.unwrap().is_empty());
+}
+
+#[test(tokio::test)]
 async fn test_open_content() {
     let temp_dir = TempDir::new().unwrap();
     let config = config_for_test(temp_dir.path());
