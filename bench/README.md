@@ -114,6 +114,19 @@ $ sudo python3 bench/compare.py
 - `--list` で、計測の一覧と終わったかどうかを表示する。
 - 結果は `bench/results/31/`。終了時に表示される手順で commit して push する。
 
+### コンテナで実行する
+
+NAS などのコンテナの中では、`sudo` を使わずに root で実行する（`baseline.py` も同じ）。
+`git`、`strace`、`findmnt` をコンテナに入れておく。
+
+```console
+$ python3 bench/compare.py --skip-memory-limit --skip-cold
+```
+
+- `--skip-memory-limit`: cgroup が読み取り専用のときに指定する。256 MiB の条件は測らない。
+- `--skip-cold`: page cache を消さない。ホストで他のサービスが動いている場合に指定する。
+  cold の値は測らない。
+
 ## ハーネス
 
 mirakc のバイナリのパスを受け取り、起動、API の負荷、計測、集計を行う。コマンドライン、設定

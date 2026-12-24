@@ -5,7 +5,8 @@
 
 Root is needed to drop the page cache and to limit the memory with a cgroup.  mirakc is built as
 the user who ran sudo.  Measurements which have a result are skipped, so the script can be run
-again after a failure.  See bench/README.md.
+again after a failure.  In a container, run it as root without sudo, and skip what the container
+cannot do with `--skip-cold` and `--skip-memory-limit`.  See bench/README.md.
 """
 
 import argparse
@@ -55,7 +56,36 @@ def output(argv):
     return subprocess.run(argv, cwd=ROOT, capture_output=True, text=True).stdout.strip()
 
 
-def check_environment():
+def add_skip_arguments(parser):
+    parser.add_argument(
+        "--skip-cold", action="store_true", help="don't drop the page cache",
+    )
+    parser.add_argument(
+        "--skip-memory-limit", action="store_true",
+        help="don't measure with the memory limited by a cgroup",
+    )
+
+
+def without_skipped(args, arguments):
+    """`arguments` of the harness without what is skipped.  None if nothing is to be measured."""
+    if args.skip_memory_limit and "--memory-limit" in arguments:
+        return None
+    return [a for a in arguments if not (args.skip_cold and a == "--cold")]
+
+
+def find_user():
+    """The user who ran sudo, or root if root runs the script directly, as in a container."""
+    if os.geteuid() != 0:
+        die(f"run `sudo python3 bench/{Path(sys.argv[0]).name}` from your own account")
+    return User(os.environ.get("SUDO_USER") or "root")
+
+
+def give_back(user):
+    """The harness ran as root."""
+    subprocess.run(["chown", "-R", f"{user.uid}:{user.gid}", str(ROOT / "bench")])
+
+
+def check_environment(memory_limit=True):
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         die("Linux on x86_64 is required")
     if sys.version_info < (3, 11):
@@ -74,11 +104,12 @@ def check_environment():
     sys.path.insert(0, str(ROOT / "bench" / "harness"))
     import run
 
-    cgroup = run.Cgroup(256 * 1024 * 1024)
-    error = cgroup.error
-    cgroup.close()
-    if error:
-        die(f"cannot limit the memory with a cgroup: {error}")
+    if memory_limit:
+        cgroup = run.Cgroup(256 * 1024 * 1024)
+        error = cgroup.error
+        cgroup.close()
+        if error:
+            die(f"cannot limit the memory with a cgroup: {error}; see --skip-memory-limit")
 
     tmp = WORK / "tmp"
     filesystem = output(["findmnt", "-n", "-o", "FSTYPE,OPTIONS", "-T", str(tmp)])
@@ -142,18 +173,21 @@ def harness(script, env_name, out, build_info, arguments):
         die(f"{script} failed with {code}, see {out}")
 
 
-def measure(build_info):
+def measure(args, build_info):
     print("\n== a short check of the harness", flush=True)
     for script in ("run.py", "recording.py"):
         out = WORK / f"smoke-{script[:-3]}"
         shutil.rmtree(ROOT / out, ignore_errors=True)
-        limit = ["--smoke", "--memory-limit", "256M"]
+        limit = [] if args.skip_memory_limit else ["--memory-limit", "256M"]
         if script == "run.py":
-            limit += ["--cold", "--syscalls"]
-        harness(script, "smoke", out, build_info, limit)
+            limit += ([] if args.skip_cold else ["--cold"]) + ["--syscalls"]
+        harness(script, "smoke", out, build_info, ["--smoke"] + limit)
 
     failed = []
     for env_name, script, arguments in measurements():
+        arguments = without_skipped(args, arguments)
+        if arguments is None:
+            continue
         if is_done(env_name):
             print(f"\n== {env_name}: skipped, there is a result")
             continue
@@ -168,18 +202,17 @@ def measure(build_info):
 
 
 def main():
-    argparse.ArgumentParser(description=__doc__.splitlines()[0]).parse_args()
-    if os.geteuid() != 0 or os.environ.get("SUDO_USER") in (None, "root"):
-        die("run `sudo python3 bench/baseline.py` from your own account")
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    add_skip_arguments(parser)
+    args = parser.parse_args()
+    user = find_user()
     os.chdir(ROOT)
-    user = User(os.environ["SUDO_USER"])
     user.run(["mkdir", "-p", str(WORK / "tmp"), str(RESULTS)])
     try:
-        check_environment()
-        measure(build(user))
+        check_environment(memory_limit=not args.skip_memory_limit)
+        measure(args, build(user))
     finally:
-        # The harness ran as root.
-        subprocess.run(["chown", "-R", f"{user.uid}:{user.gid}", str(ROOT / "bench")])
+        give_back(user)
     print(f"""
 Done.  Commit and push the results:
 

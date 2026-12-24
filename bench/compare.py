@@ -9,7 +9,8 @@ first results without measuring the comparison again.
 
 Root is needed to drop the page cache and to limit the memory with a cgroup.  mirakc is built as
 the user who ran sudo.  Measurements which have a result are skipped, so the script can be
-interrupted and run again.  See bench/README.md.
+interrupted and run again.  In a container, run it as root without sudo, and skip what the
+container cannot do with `--skip-cold` and `--skip-memory-limit`.  See bench/README.md.
 """
 
 import argparse
@@ -140,27 +141,32 @@ def harness(script, label, env_name, binary, out, build_info, arguments):
     return code in (0, 1) and (ROOT / out / "summary.md").exists()
 
 
-def check_harness(binaries, build_info):
+def check_harness(args, binaries, build_info):
     print("\n== a short check of the harness", flush=True)
     for label, name, settings in (CONFIGURATIONS[1], CONFIGURATIONS[2]):
         for script in ("run.py", "recording.py"):
             out = WORK / f"smoke-{label}-{script[:-3]}"
             shutil.rmtree(ROOT / out, ignore_errors=True)
-            arguments = settings + ["--smoke", "--memory-limit", "256M"]
+            arguments = settings + ["--smoke"]
+            if not args.skip_memory_limit:
+                arguments += MEMORY_LIMIT
             if script == "run.py":
-                arguments += ["--cold", "--syscalls"]
+                arguments += ([] if args.skip_cold else ["--cold"]) + ["--syscalls"]
             else:
                 arguments += WRITES
             if not harness(script, label, "smoke", binaries[name], out, build_info, arguments):
                 baseline.die(f"{script} does not work with {label}, see {out}")
 
 
-def measure(binaries, build_info, rounds):
-    check_harness(binaries, build_info)
+def measure(args, binaries, build_info):
+    check_harness(args, binaries, build_info)
     failed = []
     broken = []
     base_times = {}
-    for env_name, script, (label, name, settings), arguments in measurements(rounds):
+    for env_name, script, (label, name, settings), arguments in measurements(args.rounds):
+        arguments = baseline.without_skipped(args, arguments)
+        if arguments is None:
+            continue
         if is_done(label, env_name):
             print(f"\n== {label} {env_name}: skipped, there is a result")
             continue
@@ -188,6 +194,7 @@ def parse_args(argv=None):
         help="of the comparison; the plan needs 5, and a result of fewer rounds can be extended",
     )
     parser.add_argument("--list", action="store_true", help="list the measurements and exit")
+    baseline.add_skip_arguments(parser)
     return parser.parse_args(argv)
 
 
@@ -195,26 +202,26 @@ def main():
     args = parse_args()
     if args.list:
         for env_name, script, (label, _, _), arguments in measurements(args.rounds):
+            arguments = baseline.without_skipped(args, arguments)
+            if arguments is None:
+                continue
             state = "done" if is_done(label, env_name) else "todo"
             print(state, script, label, env_name, *arguments)
         return
-    if os.geteuid() != 0 or os.environ.get("SUDO_USER") in (None, "root"):
-        baseline.die("run `sudo python3 bench/compare.py` from your own account")
+    user = baseline.find_user()
     os.chdir(ROOT)
-    user = baseline.User(os.environ["SUDO_USER"])
     user.run(["mkdir", "-p", str(WORK / "tmp"), str(RESULTS)])
     try:
-        baseline.check_environment()
+        baseline.check_environment(memory_limit=not args.skip_memory_limit)
         if not shutil.which("rustup", path=f"{user.home}/.cargo/bin:{os.environ.get('PATH')}"):
             baseline.die("rustup is required to build mirakc")
         user.run(["rustup", "toolchain", "install", TOOLCHAIN, "--profile", "minimal"])
         binaries = {name: build(user, name) for name in COMMITS}
         rustc = user.run(["rustc", f"+{TOOLCHAIN}", "--version"], capture_output=True, text=True)
         build_info = f"{rustc.stdout.strip()}, cargo build --locked --release"
-        measure(binaries, build_info, args.rounds)
+        measure(args, binaries, build_info)
     finally:
-        # The harness ran as root.
-        subprocess.run(["chown", "-R", f"{user.uid}:{user.gid}", str(ROOT / "bench")])
+        baseline.give_back(user)
     print(f"""
 Done.  Commit and push the results:
 

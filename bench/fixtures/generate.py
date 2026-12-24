@@ -541,6 +541,12 @@ def make_config(root, channels, port, strings_yaml):
             "records-dir": str(root / "records"),
         },
         "channels": channels,
+        # The defaults run `mirakc-arib`, and mirakc doesn't start if it's not installed.
+        "filters": {
+            "service-filter": {"command": "cat"},
+            "program-filter": {"command": "cat"},
+        },
+        "timeshift": {"command": "cat"},
         "tuners": [
             {
                 "name": f"fake-{n}",
