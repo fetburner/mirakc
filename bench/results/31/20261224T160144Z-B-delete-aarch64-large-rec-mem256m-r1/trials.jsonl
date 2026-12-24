@@ -1,0 +1,16 @@
+{"scenario": "records_list (before recording)", "metric": "latency", "value": 111.33732200050872, "unit": "ms", "run": 0, "trial": 0}
+{"scenario": "record_by_id (before recording)", "metric": "latency", "value": 2.7066739994552336, "unit": "ms", "run": 0, "trial": 0}
+{"scenario": "programs_by_service (before recording)", "metric": "latency", "value": 1.1866249997183331, "unit": "ms", "run": 0, "trial": 0}
+{"scenario": "records_list (before recording)", "metric": "latency", "value": 99.63688599964371, "unit": "ms", "run": 0, "trial": 1}
+{"scenario": "record_by_id (before recording)", "metric": "latency", "value": 3.472577000138699, "unit": "ms", "run": 0, "trial": 1}
+{"scenario": "programs_by_service (before recording)", "metric": "latency", "value": 1.1830569992525852, "unit": "ms", "run": 0, "trial": 1}
+{"scenario": "records_list (before recording)", "metric": "latency", "value": 104.36506499991083, "unit": "ms", "run": 0, "trial": 2}
+{"scenario": "record_by_id (before recording)", "metric": "latency", "value": 1.9143489998896257, "unit": "ms", "run": 0, "trial": 2}
+{"scenario": "programs_by_service (before recording)", "metric": "latency", "value": 1.1727209994205623, "unit": "ms", "run": 0, "trial": 2}
+{"scenario": "records_list (before recording)", "metric": "latency", "value": 103.69892700055061, "unit": "ms", "run": 0, "trial": 3}
+{"scenario": "record_by_id (before recording)", "metric": "latency", "value": 3.414143000554759, "unit": "ms", "run": 0, "trial": 3}
+{"scenario": "programs_by_service (before recording)", "metric": "latency", "value": 1.1469280007077032, "unit": "ms", "run": 0, "trial": 3}
+{"scenario": "records_list (before recording)", "metric": "latency", "value": 98.00784900016879, "unit": "ms", "run": 0, "trial": 4}
+{"scenario": "record_by_id (before recording)", "metric": "latency", "value": 2.544751000641554, "unit": "ms", "run": 0, "trial": 4}
+{"scenario": "programs_by_service (before recording)", "metric": "latency", "value": 1.234578000548936, "unit": "ms", "run": 0, "trial": 4}
+{"scenario": "whole_run", "metric": "database_file_updates", "value": 0, "unit": "count", "run": 0, "trial": 0}
