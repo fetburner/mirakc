@@ -61,6 +61,7 @@ pub struct Epg<T> {
     // With the database, this holds only the services which are being collected, or whose
     // changes could not be saved.  Without it, this holds all the services.
     schedules: HashMap<ServiceId, Arc<EpgSchedule>>,
+    // Empty with the database, which holds the programs.
     programs: HashMap<ServiceId, Arc<IndexMap<Eid, EpgProgram>>>,
     // `None` if `cache_dir` is not specified or the database cannot be used.
     store: Option<Store>,
@@ -229,9 +230,41 @@ impl<T> Epg<T> {
         };
         let schedule = Arc::make_mut(schedule);
         schedule.collect_programs();
-        // Shared with `self.programs`, so it doesn't double the memory.
-        self.programs.insert(service_id, schedule.programs.clone());
+        // With the database, the programs are written there and released with the sections.
+        if self.store.is_none() {
+            self.programs.insert(service_id, schedule.programs.clone());
+        }
         schedule.programs.len()
+    }
+
+    async fn programs_of(&self, service_id: ServiceId) -> Arc<IndexMap<Eid, EpgProgram>> {
+        match self.store {
+            Some(ref store) => match store.programs(service_id).await {
+                Ok(programs) => Arc::new(programs),
+                Err(err) => {
+                    tracing::error!(%err, %service_id, "Failed to read programs");
+                    Default::default()
+                }
+            },
+            None => self.programs.get(&service_id).cloned().unwrap_or_default(),
+        }
+    }
+
+    async fn find_program(&self, program_id: ProgramId) -> Result<EpgProgram, Error> {
+        let program = match self.store {
+            Some(ref store) => store
+                .program(program_id)
+                .await
+                .map_err(anyhow::Error::from)?,
+            None => {
+                let (service_id, eid) = program_id.into();
+                self.programs
+                    .get(&service_id)
+                    .and_then(|programs| programs.get(&eid))
+                    .cloned()
+            }
+        };
+        program.ok_or(Error::ProgramNotFound)
     }
 
     // Must be called before other load functions.
@@ -310,15 +343,25 @@ impl<T> Epg<T> {
             None => true,
         };
         if imported {
+            let program_service_ids = match self.store {
+                Some(ref store) => store
+                    .program_service_ids()
+                    .await
+                    .map_err(anyhow::Error::from)?,
+                None => Vec::new(),
+            };
             // One service at a time, so that only its sections are in memory.
             for service_id in service_ids {
                 if !self.services.contains_key(&service_id) {
                     self.unsaved.removed.insert(service_id);
                     continue;
                 }
-                self.prepare_schedule(service_id, Jst::today()).await;
-                self.collect_programs(service_id);
-                self.schedules.remove(&service_id);
+                // Made only if the database has none, which has been made by an older version.
+                if !program_service_ids.contains(&service_id) {
+                    self.prepare_schedule(service_id, Jst::today()).await;
+                    self.collect_programs(service_id);
+                    self.save_schedule_of(Some(service_id)).await;
+                }
             }
         } else {
             let schedules = self.import_schedules(&cache_dir.join("schedules.json"));
@@ -329,7 +372,7 @@ impl<T> Epg<T> {
             }
             self.save_schedules().await;
         }
-        tracing::info!(schedules.len = self.programs.len(), "Loaded schedules");
+        tracing::info!("Loaded schedules");
         Ok(())
     }
 
@@ -696,10 +739,7 @@ where
         _ctx: &mut Context<Self>,
     ) -> <QueryPrograms as Message>::Reply {
         tracing::debug!(msg.name = "QueryPrograms", %msg.service_id);
-        self.programs
-            .get(&msg.service_id)
-            .cloned()
-            .unwrap_or_default()
+        self.programs_of(msg.service_id).await
     }
 }
 
@@ -724,12 +764,7 @@ where
         _ctx: &mut Context<Self>,
     ) -> <QueryProgram as Message>::Reply {
         tracing::debug!(msg.name = "QueryProgram", %msg.program_id);
-        let (service_id, eid) = msg.program_id.into();
-        let programs = self
-            .programs
-            .get(&service_id)
-            .ok_or(Error::ProgramNotFound)?;
-        programs.get(&eid).cloned().ok_or(Error::ProgramNotFound)
+        self.find_program(msg.program_id).await
     }
 }
 
@@ -907,7 +942,15 @@ where
                 // when the number of messages to be sent is larger than the capacity
                 // of the emitter's channel.  See the issue #705 for example.
                 let task = {
-                    let service_ids = self.programs.keys().cloned().collect_vec();
+                    let service_ids = match self.store {
+                        Some(ref store) => {
+                            store.program_service_ids().await.unwrap_or_else(|err| {
+                                tracing::error!(%err, "Failed to read programs");
+                                Vec::new()
+                            })
+                        }
+                        None => self.programs.keys().cloned().collect_vec(),
+                    };
                     let emitter = emitter.clone();
                     async move {
                         for service_id in service_ids.into_iter() {
@@ -1000,6 +1043,9 @@ struct EpgSchedule {
     start_index: usize, // used for implementing a ring buffer on `units`.
     #[serde(skip)]
     programs: Arc<IndexMap<Eid, EpgProgram>>,
+    // Whether `programs` has been made from the current sections.
+    #[serde(skip)]
+    collected: bool,
 }
 
 impl EpgSchedule {
@@ -1011,6 +1057,7 @@ impl EpgSchedule {
             units: Default::default(),
             start_index: 0,
             programs: Default::default(),
+            collected: false,
         }
     }
 
@@ -1054,6 +1101,7 @@ impl EpgSchedule {
         let i = self.unit_of(&section);
         let segment = section.segment_index_in_unit();
         self.units[i].update(section);
+        self.collected = false;
         (i, segment)
     }
 
@@ -1088,6 +1136,7 @@ impl EpgSchedule {
         }
         programs.shrink_to_fit();
         self.programs = Arc::new(programs);
+        self.collected = true;
     }
 }
 
@@ -1302,7 +1351,7 @@ impl From<EpgService> for MirakurunChannelService {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct EpgProgram {
     pub id: ProgramId,
     #[serde(with = "ts_milliseconds_option")]
@@ -1543,7 +1592,7 @@ mod tests {
         epg.update_schedule(create_eit_section(id, 1));
         epg.flush_schedule(id).await;
         assert!(epg.schedules.is_empty());
-        assert!(epg.programs.contains_key(&id));
+        assert!(epg.programs.is_empty());
         assert_eq!(saved_version(temp_dir.path(), id).await, Some(1));
 
         // Loaded again at the next collection.
@@ -1552,6 +1601,57 @@ mod tests {
         epg.update_schedule(create_eit_section(id, 2));
         epg.flush_schedule(id).await;
         assert_eq!(saved_version(temp_dir.path(), id).await, Some(2));
+    }
+
+    #[test(tokio::test)]
+    async fn test_programs_are_read_from_database() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let id = ServiceId::from((1, 2));
+        let mut epg = create_epg_with_store(temp_dir.path(), id).await;
+        let section = |events: &[(u16, i64)]| {
+            let mut section = create_eit_section(id, 1);
+            section.events = events
+                .iter()
+                .map(|&(event_id, minutes)| EitEvent {
+                    event_id: event_id.into(),
+                    start_time: Some(Jst::now().timestamp_millis()),
+                    duration: Some(minutes * 60000),
+                    scrambled: false,
+                    descriptors: Vec::new(),
+                })
+                .collect();
+            section
+        };
+
+        epg.prepare_schedule(id, Jst::today()).await;
+        epg.update_schedule(section(&[(1, 30), (2, 30)]));
+        epg.flush_schedule(id).await;
+        assert!(epg.schedules.is_empty());
+        let programs = epg.programs_of(id).await;
+        assert!(programs.keys().copied().eq([1.into(), 2.into()]));
+        let program_id = ProgramId::from((id, Eid::from(2)));
+        assert_matches!(epg.find_program(program_id).await, Ok(program) => {
+            assert_eq!(program.duration, Some(Duration::minutes(30)));
+        });
+
+        // The program 1 is removed, and the program 2 is changed.
+        epg.prepare_schedule(id, Jst::today()).await;
+        epg.update_schedule(section(&[(2, 45), (3, 30)]));
+        epg.flush_schedule(id).await;
+        let programs = epg.programs_of(id).await;
+        assert!(programs.keys().copied().eq([2.into(), 3.into()]));
+        assert_matches!(epg.find_program(program_id).await, Ok(program) => {
+            assert_eq!(program.duration, Some(Duration::minutes(45)));
+        });
+        assert_matches!(
+            epg.find_program(ProgramId::from((id, Eid::from(1)))).await,
+            Err(Error::ProgramNotFound)
+        );
+
+        // Kept after a restart.
+        let restarted = create_epg_with_store(temp_dir.path(), id).await;
+        assert!(restarted.schedules.is_empty());
+        assert_eq!(restarted.programs_of(id).await.len(), 2);
     }
 
     #[test(tokio::test)]

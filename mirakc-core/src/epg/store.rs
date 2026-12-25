@@ -3,7 +3,7 @@
 //!
 //! A row holds a segment, which is 3 hours of a service, and only the segments which have been
 //! changed are written.  The sections of a service are read into memory only while they are
-//! collected.  The programs are still kept in memory.
+//! collected.  The programs made from them are kept in another table and read at every query.
 //!
 //! All the data can be collected again, so a database which cannot be read is removed.
 
@@ -12,21 +12,26 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
+use indexmap::IndexMap;
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
+use rusqlite::Transaction;
 use rusqlite::TransactionBehavior;
 use rusqlite::params;
 
+use super::EpgProgram;
 use super::EpgSchedule;
 use super::EpgSegment;
 use crate::config::SqliteConfig;
+use crate::models::Eid;
+use crate::models::ProgramId;
 use crate::models::ServiceId;
 use crate::sqlite::Database;
 use crate::sqlite::Error;
 use crate::sqlite::Result;
 
 /// Stored in `PRAGMA user_version`.
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE segments (
@@ -37,6 +42,17 @@ CREATE TABLE segments (
     PRIMARY KEY (service_id, unit, segment)
 ) STRICT;
 CREATE TABLE meta (key TEXT PRIMARY KEY) STRICT;
+";
+
+// Added in the version 2.  `seq` is the order of the programs of a service.
+const PROGRAMS_SCHEMA: &str = "
+CREATE TABLE programs (
+    program_id INTEGER PRIMARY KEY,
+    service_id INTEGER NOT NULL,
+    seq INTEGER NOT NULL,
+    data TEXT NOT NULL
+) STRICT;
+CREATE INDEX programs_service_id ON programs (service_id, seq);
 ";
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -91,6 +107,46 @@ impl Store {
             .await
     }
 
+    /// Services which have programs.
+    pub async fn program_service_ids(&self) -> Result<Vec<ServiceId>> {
+        self.db
+            .read(|tx| {
+                tx.prepare("SELECT DISTINCT service_id FROM programs")?
+                    .query_map([], |row| Ok(ServiceId::from(row.get::<_, i64>(0)? as u64)))?
+                    .collect()
+            })
+            .await
+    }
+
+    pub async fn programs(&self, service_id: ServiceId) -> Result<IndexMap<Eid, EpgProgram>> {
+        self.db
+            .read(move |tx| {
+                let mut stmt =
+                    tx.prepare("SELECT data FROM programs WHERE service_id = ?1 ORDER BY seq")?;
+                let mut rows = stmt.query([service_id.value() as i64])?;
+                let mut programs = IndexMap::new();
+                while let Some(row) = rows.next()? {
+                    let program = parse_program(row.get_ref(0)?.as_str()?)?;
+                    programs.insert(program.id.eid(), program);
+                }
+                Ok(programs)
+            })
+            .await
+    }
+
+    pub async fn program(&self, program_id: ProgramId) -> Result<Option<EpgProgram>> {
+        self.db
+            .read(move |tx| {
+                tx.query_row(
+                    "SELECT data FROM programs WHERE program_id = ?1",
+                    [program_id.value() as i64],
+                    |row| parse_program(row.get_ref(0)?.as_str()?),
+                )
+                .optional()
+            })
+            .await
+    }
+
     /// Returns an empty schedule if the service has no rows.
     pub async fn load(&self, service_id: ServiceId) -> Result<EpgSchedule> {
         self.db
@@ -123,8 +179,9 @@ impl Store {
             .await
     }
 
-    /// Writes the changed segments of `schedules` in one transaction, and marks the database as
-    /// imported.  Segments of the services which are not in `schedules` are ignored.
+    /// Writes the changed segments of `schedules` and the programs of the collected ones in one
+    /// transaction, and marks the database as imported.  Segments of the services which are not
+    /// in `schedules` are ignored.
     pub async fn save(
         &self,
         schedules: HashMap<ServiceId, Arc<EpgSchedule>>,
@@ -134,8 +191,14 @@ impl Store {
         self.db
             .write(move |tx| {
                 let mut delete = tx.prepare("DELETE FROM segments WHERE service_id = ?1")?;
+                let mut delete_programs =
+                    tx.prepare("DELETE FROM programs WHERE service_id = ?1")?;
                 for service_id in removed.iter() {
                     delete.execute([service_id.value() as i64])?;
+                    delete_programs.execute([service_id.value() as i64])?;
+                }
+                for schedule in schedules.values().filter(|schedule| schedule.collected) {
+                    write_programs(tx, schedule)?;
                 }
                 let mut upsert = tx.prepare(
                     "INSERT INTO segments (service_id, unit, segment, data) \
@@ -166,12 +229,59 @@ impl Store {
     }
 }
 
+// Only the programs which differ from the saved ones are written.
+fn write_programs(tx: &Transaction<'_>, schedule: &EpgSchedule) -> rusqlite::Result<()> {
+    let mut saved: HashMap<i64, (i64, String)> = tx
+        .prepare("SELECT program_id, seq, data FROM programs WHERE service_id = ?1")?
+        .query_map([schedule.service_id.value() as i64], |row| {
+            Ok((row.get(0)?, (row.get(1)?, row.get(2)?)))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut upsert = tx.prepare(
+        "INSERT INTO programs (program_id, service_id, seq, data) VALUES (?1, ?2, ?3, ?4) \
+         ON CONFLICT DO UPDATE SET seq = excluded.seq, data = excluded.data",
+    )?;
+    for (seq, program) in schedule.programs.values().enumerate() {
+        let program_id = program.id.value() as i64;
+        let seq = seq as i64;
+        // Compared as values, because the order of the keys of a map in JSON is not stable.
+        if let Some((saved_seq, data)) = saved.remove(&program_id) {
+            if saved_seq == seq && parse_program(&data).is_ok_and(|saved| saved == *program) {
+                continue;
+            }
+        }
+        let data = serde_json::to_string(program)
+            .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
+        upsert.execute(params![
+            program_id,
+            schedule.service_id.value() as i64,
+            seq,
+            data
+        ])?;
+    }
+    let mut delete = tx.prepare("DELETE FROM programs WHERE program_id = ?1")?;
+    for program_id in saved.keys() {
+        delete.execute([program_id])?;
+    }
+    Ok(())
+}
+
+fn parse_program(data: &str) -> rusqlite::Result<EpgProgram> {
+    serde_json::from_str(data).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(err))
+    })
+}
+
 fn migrate(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
     match version {
         VERSION => return Ok(()),
-        0 => tx.execute_batch(SCHEMA)?,
+        0 => {
+            tx.execute_batch(SCHEMA)?;
+            tx.execute_batch(PROGRAMS_SCHEMA)?;
+        }
+        1 => tx.execute_batch(PROGRAMS_SCHEMA)?,
         _ => return Err(Error::UnsupportedSchema(version)),
     }
     tx.pragma_update(None, "user_version", VERSION)?;
