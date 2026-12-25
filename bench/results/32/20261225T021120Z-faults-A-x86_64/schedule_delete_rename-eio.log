@@ -1,0 +1,134 @@
+2026-12-25T02:12:20.433697+00:00  INFO mirakc_core::config: Loaded config_path="/home/claude/mirakc/bench/.work/faults/work-A/mirakc-faults-b892v4hr/fixture/config.yml"
+2026-12-25T02:12:20.434177+00:00  INFO mirakc_core::tuner: Loaded tuners tuners.len=4
+2026-12-25T02:12:20.434400+00:00  INFO mirakc_core::epg: Loaded services services.len=9
+2026-12-25T02:12:20.434430+00:00  INFO mirakc_core::epg: Loaded clocks clocks.len=9
+2026-12-25T02:12:20.434397+00:00  INFO mirakc_core::onair::manager: No on-air program tracker is defined
+2026-12-25T02:12:20.434565+00:00  INFO mirakc_core::timeshift::manager: Timeshift recording is disabled
+2026-12-25T02:12:20.434716+00:00  INFO mirakc_core::web::api: Enable endpoints for recording
+2026-12-25T02:12:20.434735+00:00  INFO mirakc_core::web::api: Enable endpoints for records
+2026-12-25T02:12:20.437162+00:00  INFO mirakc_core::web::mount: Use the default folder view template
+2026-12-25T02:12:20.454642+00:00  INFO mirakc_core::epg: Loaded schedules schedules.len=9
+2026-12-25T02:12:20.459013+00:00  INFO mirakc_core::epg::job: Performing... job="scan-services"
+2026-12-25T02:12:20.459415+00:00  INFO mirakc_core::tuner: Streaming started channel=GR/13 user.info=Job(epg.scan-services) user.priority=-1 stream.id=0.0.1
+2026-12-25T02:12:20.462725+00:00  INFO mirakc_core::tuner: Streaming stopped stream.id=0.0.1
+2026-12-25T02:12:20.463132+00:00  INFO mirakc_core::tuner: Streaming started channel=GR/14 user.info=Job(epg.scan-services) user.priority=-1 stream.id=0.1.1
+2026-12-25T02:12:20.465863+00:00  INFO mirakc_core::tuner: Streaming stopped stream.id=0.1.1
+2026-12-25T02:12:20.466188+00:00  INFO mirakc_core::tuner: Streaming started channel=BS/BS01_0 user.info=Job(epg.scan-services) user.priority=-1 stream.id=0.2.1
+2026-12-25T02:12:20.471914+00:00  INFO mirakc_core::tuner: Streaming stopped stream.id=0.2.1
+2026-12-25T02:12:20.472336+00:00  INFO mirakc_core::tuner: Streaming started channel=CS/CS2 user.info=Job(epg.scan-services) user.priority=-1 stream.id=0.3.1
+2026-12-25T02:12:20.478196+00:00  INFO mirakc_core::tuner: Streaming stopped stream.id=0.3.1
+2026-12-25T02:12:20.478232+00:00  INFO mirakc_core::epg::job: Done job="scan-services" elapsed=19ms 204us 49ns
+2026-12-25T02:12:20.478258+00:00  INFO mirakc_core::epg::job: Scheduled job="scan-services" datetime="2026-12-25T20:01:00+09:00"
+2026-12-25T02:12:20.478267+00:00  INFO mirakc_core::epg::job: Performing... job="sync-clocks"
+2026-12-25T02:12:20.478620+00:00  INFO mirakc_core::tuner: Streaming started channel=GR/13 user.info=Job(epg.sync-clocks) user.priority=-1 stream.id=0.4.1
+2026-12-25T02:12:20.479240+00:00  INFO mirakc_core::epg: Saved services services.len=9
+2026-12-25T02:12:20.481559+00:00  INFO mirakc_core::tuner: Streaming stopped stream.id=0.4.1
+2026-12-25T02:12:20.481886+00:00  INFO mirakc_core::tuner: Streaming started channel=GR/14 user.info=Job(epg.sync-clocks) user.priority=-1 stream.id=0.5.1
+2026-12-25T02:12:20.484322+00:00  INFO mirakc_core::tuner: Streaming stopped stream.id=0.5.1
+2026-12-25T02:12:20.484667+00:00  INFO mirakc_core::tuner: Streaming started channel=BS/BS01_0 user.info=Job(epg.sync-clocks) user.priority=-1 stream.id=0.6.1
+2026-12-25T02:12:20.485312+00:00  INFO mirakc_core::recording: Loaded path="/home/claude/mirakc/bench/.work/faults/work-A/mirakc-faults-b892v4hr/fixture/recording/schedules.v1.json"
+2026-12-25T02:12:20.485333+00:00  INFO mirakc_core::recording: Added schedule.program.id=40010100056
+2026-12-25T02:12:20.485336+00:00  INFO mirakc_core::recording: Added schedule.program.id=327360102400131
+2026-12-25T02:12:20.485338+00:00  INFO mirakc_core::recording: Added schedule.program.id=60022200134
+2026-12-25T02:12:20.485342+00:00  INFO mirakc_core::recording: Added schedule.program.id=40010200253
+2026-12-25T02:12:20.485344+00:00  INFO mirakc_core::recording: Added schedule.program.id=40010300058
+2026-12-25T02:12:20.485345+00:00  INFO mirakc_core::recording: Added schedule.program.id=60022300173
+2026-12-25T02:12:20.485346+00:00  INFO mirakc_core::recording: Added schedule.program.id=60022400172
+2026-12-25T02:12:20.485353+00:00  INFO mirakc_core::recording: Added schedule.program.id=327360102400217
+2026-12-25T02:12:20.485362+00:00  INFO mirakc_core::recording: Added schedule.program.id=60022200212
+2026-12-25T02:12:20.485364+00:00  INFO mirakc_core::recording: Added schedule.program.id=40010300141
+2026-12-25T02:12:20.485364+00:00  INFO mirakc_core::recording: Added schedule.program.id=60022100119
+2026-12-25T02:12:20.485365+00:00  INFO mirakc_core::recording: Added schedule.program.id=60022400211
+2026-12-25T02:12:20.485366+00:00  INFO mirakc_core::recording: Added schedule.program.id=40010200122
+2026-12-25T02:12:20.485367+00:00  INFO mirakc_core::recording: Added schedule.program.id=60022300102
+2026-12-25T02:12:20.485378+00:00  INFO mirakc_core::recording: Added schedule.program.id=60022300117
+2026-12-25T02:12:20.485379+00:00  INFO mirakc_core::recording: Added schedule.program.id=40010100230
+2026-12-25T02:12:20.485380+00:00  INFO mirakc_core::recording: Added schedule.program.id=60022200159
+2026-12-25T02:12:20.485381+00:00  INFO mirakc_core::recording: Added schedule.program.id=327370105600160
+2026-12-25T02:12:20.485382+00:00  INFO mirakc_core::recording: Added schedule.program.id=327370105600042
+2026-12-25T02:12:20.485383+00:00  INFO mirakc_core::recording: Added schedule.program.id=60022200196
+2026-12-25T02:12:20.485384+00:00  INFO mirakc_core::recording: Added schedule.program.id=60022300252
+2026-12-25T02:12:20.485386+00:00  INFO mirakc_core::recording: Added schedule.program.id=327360102400223
+2026-12-25T02:12:20.485387+00:00  INFO mirakc_core::recording: Added schedule.program.id=60022400237
+2026-12-25T02:12:20.485388+00:00  INFO mirakc_core::recording: Added schedule.program.id=60022200138
+2026-12-25T02:12:20.485389+00:00  INFO mirakc_core::recording: Added schedule.program.id=327360102400160
+2026-12-25T02:12:20.485390+00:00  INFO mirakc_core::recording: Added schedule.program.id=327370105600243
+2026-12-25T02:12:20.485391+00:00  INFO mirakc_core::recording: Added schedule.program.id=60022200241
+2026-12-25T02:12:20.485392+00:00  INFO mirakc_core::recording: Added schedule.program.id=60022100206
+2026-12-25T02:12:20.485412+00:00  INFO mirakc_core::recording: Added schedule.program.id=40010100143
+2026-12-25T02:12:20.485413+00:00  INFO mirakc_core::recording: Added schedule.program.id=40010100170
+2026-12-25T02:12:20.485414+00:00  INFO mirakc_core::recording: Added schedule.program.id=327360102400172
+2026-12-25T02:12:20.485415+00:00  INFO mirakc_core::recording: Added schedule.program.id=60022200225
+2026-12-25T02:12:20.485416+00:00  INFO mirakc_core::recording: Added schedule.program.id=327360102400261
+2026-12-25T02:12:20.485417+00:00  INFO mirakc_core::recording: Added schedule.program.id=60022200192
+2026-12-25T02:12:20.485418+00:00  INFO mirakc_core::recording: Added schedule.program.id=40010200232
+2026-12-25T02:12:20.485419+00:00  INFO mirakc_core::recording: Added schedule.program.id=40010100100
+2026-12-25T02:12:20.485420+00:00  INFO mirakc_core::recording: Added schedule.program.id=40010100107
+2026-12-25T02:12:20.485421+00:00  INFO mirakc_core::recording: Added schedule.program.id=40010300082
+2026-12-25T02:12:20.485422+00:00  INFO mirakc_core::recording: Added schedule.program.id=40010100134
+2026-12-25T02:12:20.485423+00:00  INFO mirakc_core::recording: Added schedule.program.id=60022200071
+2026-12-25T02:12:20.485424+00:00  INFO mirakc_core::recording: Added schedule.program.id=60022400100
+2026-12-25T02:12:20.485425+00:00  INFO mirakc_core::recording: Added schedule.program.id=40010100059
+2026-12-25T02:12:20.485426+00:00  INFO mirakc_core::recording: Added schedule.program.id=327370105600157
+2026-12-25T02:12:20.485427+00:00  INFO mirakc_core::recording: Added schedule.program.id=327360102400118
+2026-12-25T02:12:20.485428+00:00  INFO mirakc_core::recording: Added schedule.program.id=60022200170
+2026-12-25T02:12:20.485429+00:00  INFO mirakc_core::recording: Added schedule.program.id=327360102400099
+2026-12-25T02:12:20.485430+00:00  INFO mirakc_core::recording: Added schedule.program.id=40010100120
+2026-12-25T02:12:20.485431+00:00  INFO mirakc_core::recording: Added schedule.program.id=60022200090
+2026-12-25T02:12:20.485434+00:00  INFO mirakc_core::recording: Added schedule.program.id=60022100236
+2026-12-25T02:12:20.485435+00:00  INFO mirakc_core::recording: Added schedule.program.id=40010100175
+2026-12-25T02:12:20.485436+00:00  INFO mirakc_core::recording: Added schedule.program.id=40010100119
+2026-12-25T02:12:20.485437+00:00  INFO mirakc_core::recording: Added schedule.program.id=60022400136
+2026-12-25T02:12:20.485438+00:00  INFO mirakc_core::recording: Added schedule.program.id=327360102400273
+2026-12-25T02:12:20.485439+00:00  INFO mirakc_core::recording: Added schedule.program.id=60022300223
+2026-12-25T02:12:20.485440+00:00  INFO mirakc_core::recording: Added schedule.program.id=60022100073
+2026-12-25T02:12:20.485441+00:00  INFO mirakc_core::recording: Added schedule.program.id=60022300247
+2026-12-25T02:12:20.485470+00:00  INFO mirakc_core::recording: Added schedule.program.id=40010300136
+2026-12-25T02:12:20.486209+00:00 ERROR mirakc_core::recording: record_path="/home/claude/mirakc/bench/.work/faults/work-A/mirakc-faults-b892v4hr/fixture/records/000001A1C0A6CF800000000950C9AD26.record.json" err=JsonError(Error("EOF while parsing a string", line: 1, column: 725)) MSG="Failed to load, maybe broken"
+2026-12-25T02:12:20.487831+00:00  INFO mirakc_core::recording: Saved schedules schedules.len=60
+2026-12-25T02:12:20.488581+00:00  INFO mirakc_core::recording: Saved schedules schedules.len=60
+2026-12-25T02:12:20.489251+00:00  INFO mirakc_core::recording: Saved schedules schedules.len=60
+2026-12-25T02:12:20.489814+00:00  INFO mirakc_core::recording: Saved schedules schedules.len=60
+2026-12-25T02:12:20.490410+00:00  INFO mirakc_core::recording: Saved schedules schedules.len=60
+2026-12-25T02:12:20.490444+00:00  INFO mirakc_core::tuner: Streaming stopped stream.id=0.6.1
+2026-12-25T02:12:20.490762+00:00  INFO mirakc_core::tuner: Streaming started channel=CS/CS2 user.info=Job(epg.sync-clocks) user.priority=-1 stream.id=0.7.1
+2026-12-25T02:12:20.491080+00:00  INFO mirakc_core::recording: Saved schedules schedules.len=60
+2026-12-25T02:12:20.491604+00:00  INFO mirakc_core::recording: Saved schedules schedules.len=60
+2026-12-25T02:12:20.492157+00:00  INFO mirakc_core::recording: Saved schedules schedules.len=60
+2026-12-25T02:12:20.493014+00:00  INFO mirakc_core::recording: Saved schedules schedules.len=60
+2026-12-25T02:12:20.497303+00:00  INFO mirakc_core::tuner: Streaming stopped stream.id=0.7.1
+2026-12-25T02:12:20.497371+00:00  INFO mirakc_core::epg::job: Done job="sync-clocks" elapsed=19ms 101us 891ns
+2026-12-25T02:12:20.497400+00:00  INFO mirakc_core::epg::job: Scheduled job="sync-clocks" datetime="2026-12-25T20:11:00+09:00"
+2026-12-25T02:12:20.497413+00:00  INFO mirakc_core::epg::job: Performing... job="update-schedules"
+2026-12-25T02:12:20.497955+00:00  INFO mirakc_core::epg: Saved clocks clocks.len=9
+2026-12-25T02:12:20.498227+00:00  INFO mirakc_core::tuner: Streaming started channel=GR/14 user.info=Job(epg.update-schedules) user.priority=-1 stream.id=0.8.1
+2026-12-25T02:12:20.502785+00:00  INFO mirakc_core::tuner: Streaming stopped stream.id=0.8.1
+2026-12-25T02:12:20.503035+00:00  INFO mirakc_core::tuner: Streaming started channel=GR/13 user.info=Job(epg.update-schedules) user.priority=-1 stream.id=0.9.1
+2026-12-25T02:12:20.503342+00:00  INFO mirakc_core::epg: Collected programs service.id=3273701056 programs.len=276
+2026-12-25T02:12:20.504179+00:00  INFO mirakc_core::recording: Saved schedules schedules.len=60
+2026-12-25T02:12:20.507588+00:00  INFO mirakc_core::tuner: Streaming stopped stream.id=0.9.1
+2026-12-25T02:12:20.507824+00:00  INFO mirakc_core::tuner: Streaming started channel=CS/CS2 user.info=Job(epg.update-schedules) user.priority=-1 stream.id=0.10.1
+2026-12-25T02:12:20.508128+00:00  INFO mirakc_core::epg: Collected programs service.id=3273601024 programs.len=279
+2026-12-25T02:12:20.508876+00:00  INFO mirakc_core::recording: Saved schedules schedules.len=60
+2026-12-25T02:12:20.524587+00:00  INFO mirakc_core::tuner: Streaming stopped stream.id=0.10.1
+2026-12-25T02:12:20.525006+00:00  INFO mirakc_core::tuner: Streaming started channel=BS/BS01_0 user.info=Job(epg.update-schedules) user.priority=-1 stream.id=0.11.1
+2026-12-25T02:12:20.525402+00:00  INFO mirakc_core::epg: Collected programs service.id=600223 programs.len=249
+2026-12-25T02:12:20.525807+00:00  INFO mirakc_core::epg: Collected programs service.id=600224 programs.len=245
+2026-12-25T02:12:20.526297+00:00  INFO mirakc_core::epg: Collected programs service.id=600221 programs.len=243
+2026-12-25T02:12:20.526738+00:00  INFO mirakc_core::epg: Collected programs service.id=600222 programs.len=261
+2026-12-25T02:12:20.527653+00:00  INFO mirakc_core::recording: Saved schedules schedules.len=60
+2026-12-25T02:12:20.528778+00:00  INFO mirakc_core::recording: Saved schedules schedules.len=60
+2026-12-25T02:12:20.530306+00:00  INFO mirakc_core::recording: Saved schedules schedules.len=60
+2026-12-25T02:12:20.530852+00:00  INFO mirakc_core::recording: Saved schedules schedules.len=60
+2026-12-25T02:12:20.538228+00:00  INFO mirakc_core::tuner: Streaming stopped stream.id=0.11.1
+2026-12-25T02:12:20.538360+00:00  INFO mirakc_core::epg::job: Done job="update-schedules" elapsed=40ms 943us 467ns
+2026-12-25T02:12:20.538393+00:00  INFO mirakc_core::epg::job: Scheduled job="update-schedules" datetime="2026-12-25T20:21:00+09:00"
+2026-12-25T02:12:20.538860+00:00  INFO mirakc_core::epg: Collected programs service.id=400103 programs.len=260
+2026-12-25T02:12:20.539342+00:00  INFO mirakc_core::epg: Collected programs service.id=400101 programs.len=263
+2026-12-25T02:12:20.539733+00:00  INFO mirakc_core::epg: Collected programs service.id=400102 programs.len=245
+2026-12-25T02:12:20.549859+00:00  INFO mirakc_core::epg: Saved schedules schedules.len=9
+2026-12-25T02:12:20.550648+00:00  INFO mirakc_core::recording: Saved schedules schedules.len=60
+2026-12-25T02:12:20.551494+00:00  INFO mirakc_core::recording: Saved schedules schedules.len=60
+2026-12-25T02:12:20.552466+00:00  INFO mirakc_core::recording: Saved schedules schedules.len=60
+2026-12-25T02:12:21.879632+00:00  INFO mirakc::serve: SIGTERM received
+2026-12-25T02:12:21.879683+00:00  INFO mirakc::serve: Stopping...
