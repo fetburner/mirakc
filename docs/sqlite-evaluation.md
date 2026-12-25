@@ -264,8 +264,9 @@ A' も最後まで終わらない回があり、B を A' と比べられなか�
 
 ## C/D の要否
 
-待機中のメモリは EPG が大半を占めるので、上の基準（支配的なら C/D の sub issue を起票する）には
-当たる。根拠と、起票を録画側の採否と分けて判断する理由は
+待機中のメモリは EPG が大半を占め、上の基準（支配的なら C/D の sub issue を起票する）に当たるので、
+[#74](https://github.com/fetburner/mirakc/issues/74)（C）と
+[#75](https://github.com/fetburner/mirakc/issues/75)（D）を起票した。根拠は
 [SQLite の採否と採用範囲](sqlite-decision.md#epg構成-c--d) にある。
 
 ## 途中で打ち切る条件
