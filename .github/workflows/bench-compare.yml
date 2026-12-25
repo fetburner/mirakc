@@ -1,0 +1,51 @@
+name: bench-compare
+
+# Compares A, A' and B on GitHub-hosted x64 and arm64 runners (issues #31 and #33).  Push to a
+# `bench/run-*` branch in order to start it.  A branch ending with `-arm64` runs on arm64 only.
+on:
+  push:
+    branches:
+      - 'bench/run-*'
+
+permissions: {}
+
+jobs:
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        # The configurations are compared within a job, on the same runner.
+        part: [select, round-1, round-2, round-3, round-4, round-5]
+        runner: ${{ fromJSON(endsWith(github.ref_name, '-arm64') && '["ubuntu-24.04-arm"]' || '["ubuntu-24.04", "ubuntu-24.04-arm"]') }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 360
+    permissions:
+      contents: write  # to push the results to a branch
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0  # for the commits which are built
+          persist-credentials: false
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y strace
+      - name: Measure
+        # Leaves time to push what has been measured.
+        timeout-minutes: 340
+        env:
+          PART: ${{ matrix.part }}
+        run: sudo python3 bench/compare.py --part "$PART"
+      - name: Push the results
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          BRANCH: bench/results-31/${{ github.run_id }}-${{ matrix.runner }}-${{ matrix.part }}
+        run: |
+          test -d bench/results/31 || exit 0
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch -c "$BRANCH"
+          git add bench/results/31 ':(exclude)*.log'
+          git commit -m "bench: results of the comparison (#31, ${BRANCH##*/})"
+          git push "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}" "$BRANCH"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compares A, A' and B on a real x86_64 machine (issue #31).
+"""Compares A, A' and B on an x86_64 or aarch64 machine (issues #31 and #33).
 
     sudo python3 bench/compare.py
 
@@ -15,6 +15,7 @@ container cannot do with `--skip-cold` and `--skip-memory-limit`.  See bench/REA
 
 import argparse
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -24,6 +25,8 @@ import baseline
 from baseline import PORT, ROOT, TOOLCHAIN, WORK
 
 RESULTS = baseline.Path("bench/results/31")
+# Begins the names of the environments, so that the results of the machines are not mixed.
+ARCH = platform.machine()
 # What is measured.  The same commits are used even if the measurements are resumed later.
 COMMITS = {
     "A": baseline.A_COMMIT,
@@ -69,32 +72,37 @@ def selections():
     """(name of the environment, script, configuration, arguments)"""
     for name, settings in SETTINGS.items():
         configuration = (name, "B", settings)
-        yield ("x86_64-select", "run.py", configuration, LARGE + ONE_RUN + [
+        yield (f"{ARCH}-select", "run.py", configuration, LARGE + ONE_RUN + [
             "--startup-trials", "3", "--requests", "200", "--cold", "--syscalls",
         ])
-        yield ("x86_64-select-rec", "recording.py", configuration, LARGE + ONE_RUN + WRITES)
+        yield (f"{ARCH}-select-rec", "recording.py", configuration, LARGE + ONE_RUN + WRITES)
 
 
-def comparisons(rounds):
+def comparisons(numbers):
     """In turn, so that the configurations which are compared are measured close in time."""
     per_round = []
     for suffix, limit in (("", []), ("-mem256m", MEMORY_LIMIT)):
-        per_round.append((f"x86_64-large{suffix}", "run.py", LARGE + limit + ONE_RUN + ["--cold"]))
-        per_round.append((f"x86_64-large-rec{suffix}", "recording.py", LARGE + limit + ONE_RUN))
-        per_round.append((f"x86_64-small{suffix}", "run.py", SMALL + limit + ONE_RUN + ["--cold"]))
-    per_round.append(("x86_64-large-rec-writes", "recording.py", LARGE + ONE_RUN + WRITES))
-    for number in range(1, rounds + 1):
+        per_round.append((f"{ARCH}-large{suffix}", "run.py", LARGE + limit + ONE_RUN + ["--cold"]))
+        per_round.append((f"{ARCH}-large-rec{suffix}", "recording.py", LARGE + limit + ONE_RUN))
+        per_round.append((f"{ARCH}-small{suffix}", "run.py", SMALL + limit + ONE_RUN + ["--cold"]))
+    per_round.append((f"{ARCH}-large-rec-writes", "recording.py", LARGE + ONE_RUN + WRITES))
+    for number in numbers:
         for env_name, script, arguments in per_round:
             for configuration in CONFIGURATIONS:
                 yield f"{env_name}-r{number}", script, configuration, arguments
         if number == 1:
             for configuration in CONFIGURATIONS:
-                yield "x86_64-syscalls", "run.py", configuration, LARGE + SYSCALLS
+                yield f"{ARCH}-syscalls", "run.py", configuration, LARGE + SYSCALLS
 
 
-def measurements(rounds):
-    yield from selections()
-    yield from comparisons(rounds)
+def measurements(rounds, part=None):
+    """All the measurements, or those of a part: `select` or `round-<N>`."""
+    if part in (None, "select"):
+        yield from selections()
+    if part is None:
+        yield from comparisons(range(1, rounds + 1))
+    elif part != "select":
+        yield from comparisons([int(part.removeprefix("round-"))])
 
 
 def is_done(label, env_name):
@@ -163,7 +171,7 @@ def measure(args, binaries, build_info):
     failed = []
     broken = []
     base_times = {}
-    for env_name, script, (label, name, settings), arguments in measurements(args.rounds):
+    for env_name, script, (label, name, settings), arguments in measurements(args.rounds, args.part):
         arguments = baseline.without_skipped(args, arguments)
         if arguments is None:
             continue
@@ -187,11 +195,21 @@ def measure(args, binaries, build_info):
         print("\nwarning: these measurements failed; run again to retry them:", *failed, sep="\n  ")
 
 
+def part_name(text):
+    if text == "select" or (text.startswith("round-") and text[6:].isdigit()):
+        return text
+    raise argparse.ArgumentTypeError("`select` or `round-<N>`")
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
         "--rounds", type=int, default=5,
         help="of the comparison; the plan needs 5, and a result of fewer rounds can be extended",
+    )
+    parser.add_argument(
+        "--part", type=part_name,
+        help="`select` or `round-<N>`, in order to divide the measurements among jobs",
     )
     parser.add_argument("--list", action="store_true", help="list the measurements and exit")
     baseline.add_skip_arguments(parser)
@@ -201,7 +219,7 @@ def parse_args(argv=None):
 def main():
     args = parse_args()
     if args.list:
-        for env_name, script, (label, _, _), arguments in measurements(args.rounds):
+        for env_name, script, (label, _, _), arguments in measurements(args.rounds, args.part):
             arguments = baseline.without_skipped(args, arguments)
             if arguments is None:
                 continue
@@ -212,7 +230,9 @@ def main():
     os.chdir(ROOT)
     user.run(["mkdir", "-p", str(WORK / "tmp"), str(RESULTS)])
     try:
-        baseline.check_environment(memory_limit=not args.skip_memory_limit)
+        baseline.check_environment(
+            memory_limit=not args.skip_memory_limit, machines=("x86_64", "aarch64")
+        )
         if not shutil.which("rustup", path=f"{user.home}/.cargo/bin:{os.environ.get('PATH')}"):
             baseline.die("rustup is required to build mirakc")
         user.run(["rustup", "toolchain", "install", TOOLCHAIN, "--profile", "minimal"])

@@ -114,6 +114,19 @@ $ sudo python3 bench/compare.py
 - `--list` で、計測の一覧と終わったかどうかを表示する。
 - 結果は `bench/results/31/`。終了時に表示される手順で commit して push する。
 
+### GitHub Actions で実行する
+
+`bench/run-` で始まるブランチに push すると、`.github/workflows/bench-compare.yml` が、設定の計測と
+比較の各回を別々の job で実行する。job の中では A、A'、B を同じ runner で交互に測る。job ごとに
+runner が違うので、構成の比較は同じ job の中の値で行う。
+
+x64 と arm64（`ubuntu-24.04-arm`）の runner で同じ計測を実行する。ブランチ名が `-arm64` で終わると
+arm64 だけになる。環境名は `uname -m` で始まるので、結果は混ざらない。arm64 の runner はサーバー
+向けの CPU の仮想マシンなので、実機（#33）の代わりではなく、分けて扱う。
+
+終わった job は、結果を `bench/results-31/<run ID>-<runner>-<part>` ブランチに push する。job の一部だけを
+実行するには `--part select` や `--part round-2` を使う。
+
 ### コンテナで実行する
 
 NAS などのコンテナの中では、`sudo` を使わずに root で実行する（`baseline.py` も同じ）。
