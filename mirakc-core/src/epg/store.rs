@@ -2,7 +2,8 @@
 //! docs/sqlite-evaluation.md.
 //!
 //! A row holds a segment, which is 3 hours of a service, and only the segments which have been
-//! changed are written.  The programs are still kept in memory.
+//! changed are written.  The sections of a service are read into memory only while they are
+//! collected.  The programs are still kept in memory.
 //!
 //! All the data can be collected again, so a database which cannot be read is removed.
 
@@ -53,13 +54,6 @@ pub(super) struct Changes {
     pub removed: HashSet<ServiceId>,
 }
 
-impl Changes {
-    pub fn merge(&mut self, other: Changes) {
-        self.segments.extend(other.segments);
-        self.removed.extend(other.removed);
-    }
-}
-
 #[derive(Clone)]
 pub(super) struct Store {
     db: Database,
@@ -87,18 +81,28 @@ impl Store {
             .await
     }
 
-    pub async fn load(&self) -> Result<HashMap<ServiceId, Arc<EpgSchedule>>> {
+    pub async fn service_ids(&self) -> Result<Vec<ServiceId>> {
         self.db
             .read(|tx| {
-                let mut schedules: HashMap<ServiceId, Arc<EpgSchedule>> = HashMap::new();
+                tx.prepare("SELECT DISTINCT service_id FROM segments")?
+                    .query_map([], |row| Ok(ServiceId::from(row.get::<_, i64>(0)? as u64)))?
+                    .collect()
+            })
+            .await
+    }
+
+    /// Returns an empty schedule if the service has no rows.
+    pub async fn load(&self, service_id: ServiceId) -> Result<EpgSchedule> {
+        self.db
+            .read(move |tx| {
+                let mut schedule = EpgSchedule::new(service_id);
                 let mut stmt =
-                    tx.prepare("SELECT service_id, unit, segment, data FROM segments")?;
-                let mut rows = stmt.query([])?;
+                    tx.prepare("SELECT unit, segment, data FROM segments WHERE service_id = ?1")?;
+                let mut rows = stmt.query([service_id.value() as i64])?;
                 while let Some(row) = rows.next()? {
-                    let service_id = ServiceId::from(row.get::<_, i64>(0)? as u64);
-                    let unit: usize = row.get::<_, i64>(1)? as usize;
-                    let segment: usize = row.get::<_, i64>(2)? as usize;
-                    let data = row.get_ref(3)?.as_str()?;
+                    let unit: usize = row.get::<_, i64>(0)? as usize;
+                    let segment: usize = row.get::<_, i64>(1)? as usize;
+                    let data = row.get_ref(2)?.as_str()?;
                     let data: EpgSegment = match serde_json::from_str(data) {
                         Ok(data) => data,
                         Err(err) => {
@@ -106,10 +110,7 @@ impl Store {
                             continue;
                         }
                     };
-                    let schedule = schedules
-                        .entry(service_id)
-                        .or_insert_with(|| Arc::new(EpgSchedule::new(service_id)));
-                    let slot = Arc::make_mut(schedule)
+                    let slot = schedule
                         .units
                         .get_mut(unit)
                         .and_then(|unit| unit.segments.get_mut(segment));
@@ -117,7 +118,7 @@ impl Store {
                         *slot = data;
                     }
                 }
-                Ok(schedules)
+                Ok(schedule)
             })
             .await
     }
