@@ -2684,11 +2684,8 @@ async fn test_update_schedules_by_epg_programs() {
     let config = config_for_test(temp_dir.path());
 
     let mut epg = MockEpg::new();
-    epg.expect_call().returning(move |_| {
-        Ok(Ok(by_id(vec![
-            program!((0, 1, 1), now, "1h"),
-        ])))
-    });
+    epg.expect_call()
+        .returning(move |_| Ok(Ok(by_id(vec![program!((0, 1, 1), now, "1h")]))));
 
     let mut manager = recording_manager!(
         config,
@@ -2751,11 +2748,8 @@ async fn test_update_schedules_by_epg_programs_rescheduled() {
     let config = config_for_test(temp_dir.path());
 
     let mut epg = MockEpg::new();
-    epg.expect_call().returning(move |_| {
-        Ok(Ok(by_id(vec![
-            program!((0, 1, 1), now, "1h"),
-        ])))
-    });
+    epg.expect_call()
+        .returning(move |_| Ok(Ok(by_id(vec![program!((0, 1, 1), now, "1h")]))));
 
     let mut manager = recording_manager!(
         config,
