@@ -2940,12 +2940,18 @@ where
         service_id: ServiceId,
     ) -> bool {
         // Reading the programs of a service may be costly.
-        let has_schedules = self.schedules.iter().any(|(&program_id, schedule)| {
-            ServiceId::from(program_id) == service_id && !schedule.is_recording()
-        });
-        if !has_schedules {
+        let num_schedules = self
+            .schedules
+            .iter()
+            .filter(|&(&program_id, schedule)| {
+                ServiceId::from(program_id) == service_id && !schedule.is_recording()
+            })
+            .count();
+        if num_schedules == 0 {
             return false;
         }
+        // For the measurement of #18.
+        let started = std::time::Instant::now();
 
         let programs = match self
             .epg
@@ -3026,6 +3032,12 @@ where
                 .push(PendingEvent::Rescheduled(program_id));
         }
 
+        tracing::debug!(
+            %service_id,
+            schedules.len = num_schedules,
+            elapsed_us = started.elapsed().as_micros() as u64,
+            "Updated schedules",
+        );
         changed
     }
 }
