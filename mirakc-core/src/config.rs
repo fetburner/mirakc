@@ -321,7 +321,7 @@ impl EpgConfig {
     fn default_sqlite() -> SqliteConfig {
         SqliteConfig {
             synchronous: SqliteSynchronous::Normal,
-            cache_size: 2 * 1024 * 1024,
+            cache_size: 1024 * 1024,
             ..Default::default()
         }
     }
