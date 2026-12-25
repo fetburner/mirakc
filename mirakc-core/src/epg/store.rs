@@ -15,11 +15,13 @@ use std::io::BufReader;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::mpsc;
 
 use anyhow::Result;
 use anyhow::anyhow;
 use indexmap::IndexMap;
 use serde::Deserialize;
+use tokio::sync::oneshot;
 
 use super::EpgProgram;
 use super::EpgSchedule;
@@ -57,9 +59,41 @@ struct SavedUnit {
     segments: Vec<EpgSegment>,
 }
 
+// A thread which runs jobs one by one, like the threads of the database, so that the large buffers
+// are allocated and reused by the same thread.
+#[derive(Clone)]
+struct Worker(mpsc::Sender<Box<dyn FnOnce() + Send>>);
+
+impl Worker {
+    fn spawn(name: &str) -> Result<Self> {
+        let (sender, receiver) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        std::thread::Builder::new()
+            .name(name.to_string())
+            .spawn(move || receiver.into_iter().for_each(|job| job()))?;
+        Ok(Worker(sender))
+    }
+
+    async fn run<T: Send + 'static>(
+        &self,
+        f: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let (sender, receiver) = oneshot::channel();
+        self.0
+            .send(Box::new(move || {
+                let _ = sender.send(f());
+            }))
+            .map_err(|_| anyhow!("The thread has stopped"))?;
+        receiver.await?
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Store {
     dir: Arc<PathBuf>,
+    // The same division of work as the database.
+    reader: Worker,
+    bulk: Worker,
+    writer: Worker,
 }
 
 impl Store {
@@ -68,7 +102,12 @@ impl Store {
         let dir = path.with_file_name("epg-files");
         std::fs::create_dir_all(dir.join("sections"))?;
         std::fs::create_dir_all(dir.join("programs"))?;
-        Ok(Store { dir: Arc::new(dir) })
+        Ok(Store {
+            dir: Arc::new(dir),
+            reader: Worker::spawn("epg-reader")?,
+            bulk: Worker::spawn("epg-bulk")?,
+            writer: Worker::spawn("epg-writer")?,
+        })
     }
 
     /// Whether `schedules.json` has been imported, or there was nothing to import.
@@ -86,7 +125,8 @@ impl Store {
     }
 
     pub async fn programs(&self, service_id: ServiceId) -> Result<IndexMap<Eid, EpgProgram>> {
-        self.run(move |store| store.read_programs(service_id)).await
+        self.run(&self.reader, move |store| store.read_programs(service_id))
+            .await
     }
 
     /// The programs of the services in the order of `service_ids`.  The programs in `unsaved` are
@@ -96,7 +136,7 @@ impl Store {
         service_ids: Vec<ServiceId>,
         unsaved: HashMap<ServiceId, Arc<IndexMap<Eid, EpgProgram>>>,
     ) -> Result<Vec<Arc<IndexMap<Eid, EpgProgram>>>> {
-        self.run(move |store| {
+        self.run(&self.bulk, move |store| {
             service_ids
                 .iter()
                 .map(|service_id| match unsaved.get(service_id) {
@@ -116,7 +156,12 @@ impl Store {
         service_ids: Vec<ServiceId>,
         unsaved: HashMap<ServiceId, Arc<IndexMap<Eid, EpgProgram>>>,
     ) -> Result<Vec<u8>> {
-        self.run(move |store| {
+        let worker = if service_ids.len() > 1 {
+            &self.bulk
+        } else {
+            &self.reader
+        };
+        self.run(worker, move |store| {
             let mut json = JsonArray::new();
             for service_id in service_ids.iter() {
                 if let Some(programs) = unsaved.get(service_id) {
@@ -136,7 +181,7 @@ impl Store {
     }
 
     pub async fn program_json(&self, program_id: ProgramId) -> Result<Option<Vec<u8>>> {
-        self.run(move |store| {
+        self.run(&self.reader, move |store| {
             let data = store.read_program_file(program_id.into())?;
             Ok(find(&data, program_id).map(|(_, api)| api.to_vec()))
         })
@@ -144,7 +189,7 @@ impl Store {
     }
 
     pub async fn program(&self, program_id: ProgramId) -> Result<Option<EpgProgram>> {
-        self.run(move |store| {
+        self.run(&self.reader, move |store| {
             let data = store.read_program_file(program_id.into())?;
             match find(&data, program_id) {
                 Some((program, _)) => Ok(Some(serde_json::from_slice(program)?)),
@@ -156,7 +201,7 @@ impl Store {
 
     /// Returns an empty schedule if the service has no file.
     pub async fn load(&self, service_id: ServiceId) -> Result<EpgSchedule> {
-        self.run(move |store| {
+        self.run(&self.reader, move |store| {
             let file = match File::open(store.sections_path(service_id)) {
                 Ok(file) => file,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -190,7 +235,7 @@ impl Store {
         removed: Vec<ServiceId>,
         write_programs_of: HashSet<ServiceId>,
     ) -> Result<()> {
-        self.run(move |store| {
+        self.run(&self.writer, move |store| {
             for service_id in removed.into_iter() {
                 remove_file(&store.programs_path(service_id))?;
                 remove_file(&store.sections_path(service_id))?;
@@ -219,13 +264,13 @@ impl Store {
         .await
     }
 
-    async fn run<T, F>(&self, f: F) -> Result<T>
+    async fn run<T, F>(&self, worker: &Worker, f: F) -> Result<T>
     where
         F: FnOnce(&Store) -> Result<T> + Send + 'static,
         T: Send + 'static,
     {
         let store = self.clone();
-        tokio::task::spawn_blocking(move || f(&store)).await?
+        worker.run(move || f(&store)).await
     }
 
     // Empty if the service has no file.
