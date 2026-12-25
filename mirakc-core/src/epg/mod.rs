@@ -301,12 +301,12 @@ impl<T> Epg<T> {
                 tracing::warn!(%err, ?path, "Remove the database, which cannot be read");
                 self.store = None;
                 remove_database(&path);
-                self.open_store(&path).await.map_err(anyhow::Error::from)?
+                self.open_store(&path).await?
             }
         };
 
         let imported = match self.store {
-            Some(ref store) => store.is_imported().await.map_err(anyhow::Error::from)?,
+            Some(ref store) => store.is_imported().await?,
             None => true,
         };
         if imported {
