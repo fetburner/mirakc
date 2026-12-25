@@ -7,9 +7,8 @@
 **録画側は採用する。** 録画の予約・履歴・record metadata を SQLite に移し、TS コンテンツは今の
 ままにする。PoC のコードをそのまま main に移すことは前提にしない。
 
-**EPG まで広げるか（採用範囲が「録画のみ」か「EPG の永続化まで」「全面」か）は、まだ決めない。**
-構成 C（[#74](https://github.com/fetburner/mirakc/issues/74)）と D
-（[#75](https://github.com/fetburner/mirakc/issues/75)）の評価の後で決める。
+**採用範囲は「録画のみ」とする。** EPG の SQLite 化（構成 C / D）は本実装に入れない。理由は
+[EPG（構成 C / D）](#epg構成-c--d)にある。
 
 理由:
 
@@ -91,13 +90,19 @@
 
 ### D: 番組の検索も SQLite にする（#75）
 
-実装も比較もしていない。
+**採用しない案とする。** 数値は [`bench/results/75/`](../bench/results/75/README.md)。2 段階で測った。
 
-- 待機中のメモリは EPG が大半を占める。A'、予約 10 件、record 100 件、番組 17,045 件で PSS は
-  約 100〜115 MiB、EIT を空にすると約 15 MiB だった
-  （[`bench/results/34/epg_memory.py`](../bench/results/34/epg_memory.py)、手元の x86_64 の仮想マシン）。
-- 今の実装は、受信した section と検索用の番組の map の両方をメモリに持つ。D の前段として、section
-  だけを DB に置き、map はメモリに残す方法もある。減る量は測っていない。
+- **D2（section も番組の map も DB に置く）**: 再起動後の待機中の PSS は 95 → 41 MiB に減る。
+  一方、番組の全件の取得は時間と CPU が 2 倍になり、合意した API の p99 の許容値を超える。
+  DB も 55 MB になる。
+- **D1（section だけ DB に置く）**: 待機中の PSS は 95 → 67 MiB に減り、API の p99 は許容値の
+  範囲だった。ただし、同じ効果は section をサービスごとの JSON ファイルに分けても得られる
+  可能性があり、比べていない。この効果だけでは EPG を SQLite にする根拠が足りない。
+
+EPG のメモリを減らすなら、「収集中でないサービスの section をメモリに持たない」改善を、JSON の
+ままの方法と比べて、別の issue で扱う。
+
+測定は手元の仮想マシン 1 台で、GitHub の runner と実機では測っていない。
 
 録画側の採否は C / D の結果に左右されないので、先に決めた。
 
