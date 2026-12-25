@@ -61,7 +61,8 @@ pub struct Epg<T> {
     // With the database, this holds only the services which are being collected, or whose
     // changes could not be saved.  Without it, this holds all the services.
     schedules: HashMap<ServiceId, Arc<EpgSchedule>>,
-    // Empty with the database, which holds the programs.
+    // With the database, which holds the programs, this holds only the programs which have not
+    // been saved yet.
     programs: HashMap<ServiceId, Arc<IndexMap<Eid, EpgProgram>>>,
     // `None` if `cache_dir` is not specified or the database cannot be used.
     store: Option<Store>,
@@ -230,39 +231,40 @@ impl<T> Epg<T> {
         };
         let schedule = Arc::make_mut(schedule);
         schedule.collect_programs();
-        // With the database, the programs are written there and released with the sections.
-        if self.store.is_none() {
-            self.programs.insert(service_id, schedule.programs.clone());
-        }
+        // With the database, they are released once they have been written there.
+        self.programs.insert(service_id, schedule.programs.clone());
         schedule.programs.len()
     }
 
-    async fn programs_of(&self, service_id: ServiceId) -> Arc<IndexMap<Eid, EpgProgram>> {
+    // An error must not be treated as no programs, which would remove the recording schedules.
+    async fn programs_of(
+        &self,
+        service_id: ServiceId,
+    ) -> Result<Arc<IndexMap<Eid, EpgProgram>>, Error> {
+        if let Some(programs) = self.programs.get(&service_id) {
+            return Ok(programs.clone());
+        }
         match self.store {
-            Some(ref store) => match store.programs(service_id).await {
-                Ok(programs) => Arc::new(programs),
-                Err(err) => {
-                    tracing::error!(%err, %service_id, "Failed to read programs");
-                    Default::default()
-                }
-            },
-            None => self.programs.get(&service_id).cloned().unwrap_or_default(),
+            Some(ref store) => {
+                let programs = store
+                    .programs(service_id)
+                    .await
+                    .map_err(anyhow::Error::from)?;
+                Ok(Arc::new(programs))
+            }
+            None => Ok(Default::default()),
         }
     }
 
     async fn find_program(&self, program_id: ProgramId) -> Result<EpgProgram, Error> {
-        let program = match self.store {
-            Some(ref store) => store
+        let (service_id, eid) = program_id.into();
+        let program = match (self.programs.get(&service_id), &self.store) {
+            (Some(programs), _) => programs.get(&eid).cloned(),
+            (None, Some(store)) => store
                 .program(program_id)
                 .await
                 .map_err(anyhow::Error::from)?,
-            None => {
-                let (service_id, eid) = program_id.into();
-                self.programs
-                    .get(&service_id)
-                    .and_then(|programs| programs.get(&eid))
-                    .cloned()
-            }
+            (None, None) => None,
         };
         program.ok_or(Error::ProgramNotFound)
     }
@@ -499,7 +501,11 @@ impl<T> Epg<T> {
                 }
                 self.unsaved.removed.clear();
                 for service_id in service_ids {
-                    self.schedules.remove(&service_id);
+                    let schedule = self.schedules.remove(&service_id);
+                    // The programs have been written only if they are of the saved sections.
+                    if schedule.is_some_and(|schedule| schedule.collected) {
+                        self.programs.remove(&service_id);
+                    }
                 }
                 if target.is_none() {
                     tracing::info!(segments.len = num_segments, "Saved schedules");
@@ -721,7 +727,7 @@ where
 // query programs
 
 #[derive(Message)]
-#[reply(Arc<IndexMap<Eid, EpgProgram>>)]
+#[reply(Result<Arc<IndexMap<Eid, EpgProgram>>, Error>)]
 pub struct QueryPrograms {
     pub service_id: ServiceId,
 }
@@ -942,15 +948,14 @@ where
                 // when the number of messages to be sent is larger than the capacity
                 // of the emitter's channel.  See the issue #705 for example.
                 let task = {
-                    let service_ids = match self.store {
-                        Some(ref store) => {
-                            store.program_service_ids().await.unwrap_or_else(|err| {
-                                tracing::error!(%err, "Failed to read programs");
-                                Vec::new()
-                            })
+                    let mut service_ids = self.programs.keys().cloned().collect_vec();
+                    if let Some(ref store) = self.store {
+                        match store.program_service_ids().await {
+                            Ok(ids) => service_ids.extend(ids),
+                            Err(err) => tracing::error!(%err, "Failed to read programs"),
                         }
-                        None => self.programs.keys().cloned().collect_vec(),
-                    };
+                        service_ids = service_ids.into_iter().unique().collect_vec();
+                    }
                     let emitter = emitter.clone();
                     async move {
                         for service_id in service_ids.into_iter() {
@@ -1627,7 +1632,7 @@ mod tests {
         epg.update_schedule(section(&[(1, 30), (2, 30)]));
         epg.flush_schedule(id).await;
         assert!(epg.schedules.is_empty());
-        let programs = epg.programs_of(id).await;
+        let programs = epg.programs_of(id).await.unwrap();
         assert!(programs.keys().copied().eq([1.into(), 2.into()]));
         let program_id = ProgramId::from((id, Eid::from(2)));
         assert_matches!(epg.find_program(program_id).await, Ok(program) => {
@@ -1638,7 +1643,7 @@ mod tests {
         epg.prepare_schedule(id, Jst::today()).await;
         epg.update_schedule(section(&[(2, 45), (3, 30)]));
         epg.flush_schedule(id).await;
-        let programs = epg.programs_of(id).await;
+        let programs = epg.programs_of(id).await.unwrap();
         assert!(programs.keys().copied().eq([2.into(), 3.into()]));
         assert_matches!(epg.find_program(program_id).await, Ok(program) => {
             assert_eq!(program.duration, Some(Duration::minutes(45)));
@@ -1651,7 +1656,47 @@ mod tests {
         // Kept after a restart.
         let restarted = create_epg_with_store(temp_dir.path(), id).await;
         assert!(restarted.schedules.is_empty());
-        assert_eq!(restarted.programs_of(id).await.len(), 2);
+        assert_eq!(restarted.programs_of(id).await.unwrap().len(), 2);
+    }
+
+    #[test(tokio::test)]
+    async fn test_programs_which_are_not_saved_are_read_from_memory() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let id = ServiceId::from((1, 2));
+        let mut epg = create_epg_with_store(temp_dir.path(), id).await;
+        epg.prepare_schedule(id, Jst::today()).await;
+        let mut section = create_eit_section(id, 1);
+        section.events = vec![EitEvent {
+            event_id: 1.into(),
+            start_time: Some(Jst::now().timestamp_millis()),
+            duration: Some(60000),
+            scrambled: false,
+            descriptors: Vec::new(),
+        }];
+        epg.update_schedule(section);
+
+        let conn = rusqlite::Connection::open(temp_dir.path().join("epg.sqlite3")).unwrap();
+        conn.execute_batch("ALTER TABLE segments RENAME TO renamed")
+            .unwrap();
+        epg.flush_schedule(id).await;
+        assert_eq!(epg.programs_of(id).await.unwrap().len(), 1);
+        assert!(
+            epg.find_program(ProgramId::from((id, Eid::from(1))))
+                .await
+                .is_ok()
+        );
+
+        // Released once saved.
+        conn.execute_batch("ALTER TABLE renamed RENAME TO segments")
+            .unwrap();
+        epg.save_schedules().await;
+        assert!(epg.programs.is_empty());
+        assert_eq!(epg.programs_of(id).await.unwrap().len(), 1);
+
+        // An error is not treated as no programs.
+        conn.execute_batch("ALTER TABLE programs RENAME TO renamed")
+            .unwrap();
+        assert!(epg.programs_of(id).await.is_err());
     }
 
     #[test(tokio::test)]

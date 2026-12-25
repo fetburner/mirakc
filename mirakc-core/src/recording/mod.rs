@@ -2939,7 +2939,13 @@ where
         now: DateTime<Jst>,
         service_id: ServiceId,
     ) -> bool {
-        let programs = match self.epg.call(QueryPrograms { service_id }).await {
+        let programs = match self
+            .epg
+            .call(QueryPrograms { service_id })
+            .await
+            .map_err(Error::from)
+            .and_then(|result| result)
+        {
             Ok(programs) => programs,
             Err(err) => {
                 tracing::error!(%err, %service_id, "Failed to update schedules");

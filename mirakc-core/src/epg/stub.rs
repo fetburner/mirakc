@@ -102,10 +102,10 @@ impl Call<QueryPrograms> for EpgStub {
     async fn call(&self, msg: QueryPrograms) -> actlet::Result<<QueryPrograms as Message>::Reply> {
         let now = Jst::now();
         match msg.service_id.sid().value() {
-            0 => Ok(Default::default()),
-            _ => Ok(Arc::new(indexmap! {
+            0 => Ok(Ok(Default::default())),
+            _ => Ok(Ok(Arc::new(indexmap! {
                 1.into() => program!((msg.service_id, 1.into()), now, "1h"),
-            })),
+            }))),
         }
     }
 }

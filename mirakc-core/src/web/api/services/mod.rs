@@ -135,7 +135,7 @@ where
     let _service = epg.call(epg::QueryService { service_id }).await??;
     let programs = epg
         .call(epg::QueryPrograms { service_id })
-        .await?
+        .await??
         .values()
         .cloned()
         .map(MirakurunProgram::from)

@@ -32,7 +32,7 @@ where
     let services = epg.call(epg::QueryServices).await?;
     let mut result = vec![];
     for &service_id in services.keys() {
-        let programs = epg.call(epg::QueryPrograms { service_id }).await?;
+        let programs = epg.call(epg::QueryPrograms { service_id }).await??;
         result.reserve(programs.len());
         result.extend(programs.values().cloned().map(MirakurunProgram::from));
     }

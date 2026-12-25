@@ -2685,9 +2685,9 @@ async fn test_update_schedules_by_epg_programs() {
 
     let mut epg = MockEpg::new();
     epg.expect_call().returning(move |_| {
-        Ok(Arc::new(indexmap! {
+        Ok(Ok(Arc::new(indexmap! {
             1.into() => program!((0, 1, 1), now, "1h"),
-        }))
+        })))
     });
 
     let mut manager = recording_manager!(
@@ -2752,9 +2752,9 @@ async fn test_update_schedules_by_epg_programs_rescheduled() {
 
     let mut epg = MockEpg::new();
     epg.expect_call().returning(move |_| {
-        Ok(Arc::new(indexmap! {
+        Ok(Ok(Arc::new(indexmap! {
             1.into() => program!((0, 1, 1), now, "1h"),
-        }))
+        })))
     });
 
     let mut manager = recording_manager!(
@@ -2801,10 +2801,10 @@ async fn test_update_schedules_by_epg_programs_back_to_queue() {
 
     let mut epg = MockEpg::new();
     epg.expect_call().returning(move |_| {
-        Ok(Arc::new(indexmap! {
+        Ok(Ok(Arc::new(indexmap! {
             1.into() => program!((0, 1, 1), future, "1h"),
             2.into() => program!((0, 1, 2), past, "1h"),
-        }))
+        })))
     });
 
     let mut manager = recording_manager!(
@@ -2843,6 +2843,37 @@ async fn test_update_schedules_by_epg_programs_back_to_queue() {
         manager.schedules[&(0, 1, 2).into()].state,
         RecordingScheduleState::Rescheduling
     );
+}
+
+#[test(tokio::test)]
+async fn test_update_schedules_by_epg_programs_fails() {
+    let temp_dir = TempDir::new().unwrap();
+    let config = config_for_test(temp_dir.path());
+
+    let mut epg = MockEpg::new();
+    epg.expect_call()
+        .returning(|_| Ok(Err(Error::from(anyhow::anyhow!("Failed to read")))));
+
+    let mut manager = recording_manager!(
+        config,
+        TunerManagerStub::default(),
+        epg,
+        OnairProgramManagerStub
+    );
+    let now = Jst::now();
+    let schedule = recording_schedule!(
+        RecordingScheduleState::Scheduled,
+        program!((0, 1, 1), now),
+        service!((0, 1), "sv", channel_gr!("ch", "ch")),
+        recording_options!("1.m2ts", 0)
+    );
+    assert_matches!(manager.add_schedule(schedule), Ok(()));
+
+    let changed = manager
+        .update_schedules_by_epg_programs(now, (0, 1).into())
+        .await;
+    assert!(!changed);
+    assert_eq!(manager.schedules.len(), 1);
 }
 
 // The program comes back in EIT[p/f] without changing its start time.
