@@ -24,6 +24,7 @@ use super::EpgSchedule;
 use super::EpgSegment;
 use crate::config::SqliteConfig;
 use crate::models::Eid;
+use crate::models::MirakurunProgram;
 use crate::models::ProgramId;
 use crate::models::ServiceId;
 use crate::sqlite::Database;
@@ -31,7 +32,7 @@ use crate::sqlite::Error;
 use crate::sqlite::Result;
 
 /// Stored in `PRAGMA user_version`.
-const VERSION: i64 = 2;
+const VERSION: i64 = 3;
 
 const SCHEMA: &str = "
 CREATE TABLE segments (
@@ -44,13 +45,16 @@ CREATE TABLE segments (
 CREATE TABLE meta (key TEXT PRIMARY KEY) STRICT;
 ";
 
-// Added in the version 2.  `seq` is the order of the programs of a service.
+// Added in the version 2.  `seq` is the order of the programs of a service.  `api` is the JSON
+// which the web API returns, so that it doesn't have to be made for each request.  It depends on
+// the code, so it has to be remade when the conversion is changed.
 const PROGRAMS_SCHEMA: &str = "
 CREATE TABLE programs (
     program_id INTEGER PRIMARY KEY,
     service_id INTEGER NOT NULL,
     seq INTEGER NOT NULL,
-    data TEXT NOT NULL
+    data TEXT NOT NULL,
+    api TEXT NOT NULL
 ) STRICT;
 CREATE INDEX programs_service_id ON programs (service_id, seq);
 ";
@@ -138,6 +142,49 @@ impl Store {
                         None => read_programs(tx, *service_id).map(Arc::new),
                     })
                     .collect()
+            })
+            .await
+    }
+
+    /// The JSON array of the programs of the services in the order of `service_ids`, which is made
+    /// without parsing the programs.  The programs in `unsaved` are used instead of those in the
+    /// database.
+    pub async fn programs_json(
+        &self,
+        service_ids: Vec<ServiceId>,
+        unsaved: HashMap<ServiceId, Arc<IndexMap<Eid, EpgProgram>>>,
+    ) -> Result<Vec<u8>> {
+        self.db
+            .read(move |tx| {
+                let mut json = JsonArray::new();
+                let mut stmt =
+                    tx.prepare("SELECT api FROM programs WHERE service_id = ?1 ORDER BY seq")?;
+                for service_id in service_ids.iter() {
+                    if let Some(programs) = unsaved.get(service_id) {
+                        for program in programs.values() {
+                            json.push(&program_json(program).map_err(to_sql_error)?);
+                        }
+                        continue;
+                    }
+                    let mut rows = stmt.query([service_id.value() as i64])?;
+                    while let Some(row) = rows.next()? {
+                        json.push(row.get_ref(0)?.as_str()?.as_bytes());
+                    }
+                }
+                Ok(json.finish())
+            })
+            .await
+    }
+
+    pub async fn program_json(&self, program_id: ProgramId) -> Result<Option<Vec<u8>>> {
+        self.db
+            .read(move |tx| {
+                tx.query_row(
+                    "SELECT api FROM programs WHERE program_id = ?1",
+                    [program_id.value() as i64],
+                    |row| Ok(row.get_ref(0)?.as_str()?.as_bytes().to_vec()),
+                )
+                .optional()
             })
             .await
     }
@@ -251,6 +298,36 @@ fn read_programs(
     Ok(programs)
 }
 
+/// The JSON of a program which the web API returns.
+pub(super) fn program_json(program: &EpgProgram) -> serde_json::Result<Vec<u8>> {
+    serde_json::to_vec(&MirakurunProgram::from(program.clone()))
+}
+
+/// Builds a JSON array from the JSON of the elements.
+pub(super) struct JsonArray(Vec<u8>);
+
+impl JsonArray {
+    pub fn new() -> Self {
+        JsonArray(vec![b'['])
+    }
+
+    pub fn push(&mut self, element: &[u8]) {
+        if self.0.len() > 1 {
+            self.0.push(b',');
+        }
+        self.0.extend_from_slice(element);
+    }
+
+    pub fn finish(mut self) -> Vec<u8> {
+        self.0.push(b']');
+        self.0
+    }
+}
+
+fn to_sql_error(err: serde_json::Error) -> rusqlite::Error {
+    rusqlite::Error::ToSqlConversionFailure(Box::new(err))
+}
+
 // Only the programs which differ from the saved ones are written.
 fn write_programs(tx: &Transaction<'_>, schedule: &EpgSchedule) -> rusqlite::Result<()> {
     let mut saved: HashMap<i64, (i64, String)> = tx
@@ -260,25 +337,32 @@ fn write_programs(tx: &Transaction<'_>, schedule: &EpgSchedule) -> rusqlite::Res
         })?
         .collect::<rusqlite::Result<_>>()?;
     let mut upsert = tx.prepare(
-        "INSERT INTO programs (program_id, service_id, seq, data) VALUES (?1, ?2, ?3, ?4) \
-         ON CONFLICT DO UPDATE SET seq = excluded.seq, data = excluded.data",
+        "INSERT INTO programs (program_id, service_id, seq, data, api) \
+         VALUES (?1, ?2, ?3, ?4, ?5) \
+         ON CONFLICT DO UPDATE SET seq = excluded.seq, data = excluded.data, api = excluded.api",
     )?;
     for (seq, program) in schedule.programs.values().enumerate() {
         let program_id = program.id.value() as i64;
         let seq = seq as i64;
-        // Compared as values, because the order of the keys of a map in JSON is not stable.
-        if let Some((saved_seq, data)) = saved.remove(&program_id) {
-            if saved_seq == seq && parse_program(&data).is_ok_and(|saved| saved == *program) {
+        let data = serde_json::to_string(program).map_err(to_sql_error)?;
+        // Parsed only if the text differs, because the order of the keys of a map in JSON is not
+        // stable.
+        if let Some((saved_seq, saved_data)) = saved.remove(&program_id) {
+            if saved_seq == seq
+                && (saved_data == data
+                    || parse_program(&saved_data).is_ok_and(|saved| saved == *program))
+            {
                 continue;
             }
         }
-        let data = serde_json::to_string(program)
-            .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
+        let api = program_json(program).map_err(to_sql_error)?;
+        let api = String::from_utf8(api).expect("JSON is UTF-8");
         upsert.execute(params![
             program_id,
             schedule.service_id.value() as i64,
             seq,
-            data
+            data,
+            api
         ])?;
     }
     let mut delete = tx.prepare("DELETE FROM programs WHERE program_id = ?1")?;
@@ -304,6 +388,11 @@ fn migrate(conn: &mut Connection) -> Result<()> {
             tx.execute_batch(PROGRAMS_SCHEMA)?;
         }
         1 => tx.execute_batch(PROGRAMS_SCHEMA)?,
+        // The programs are made again from the sections.
+        2 => {
+            tx.execute_batch("DROP TABLE programs")?;
+            tx.execute_batch(PROGRAMS_SCHEMA)?;
+        }
         _ => return Err(Error::UnsupportedSchema(version)),
     }
     tx.pragma_update(None, "user_version", VERSION)?;

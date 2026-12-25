@@ -128,6 +128,13 @@ impl Call<QueryProgramsReader> for EpgStub {
                 programs.insert(*service_id, service_programs);
             }
         }
+        // The same program as `QueryProgram` returns for `/programs/1`.
+        let program_id = ProgramId::from(1u64);
+        let (service_id, eid) = program_id.into();
+        programs.insert(
+            service_id,
+            Arc::new(indexmap! { eid => EpgProgram::new(program_id) }),
+        );
         Ok(ProgramsReader::in_memory(programs))
     }
 }

@@ -24,19 +24,15 @@ use crate::onair;
 )]
 pub(super) async fn list<E>(
     State(EpgExtractor(epg)): State<EpgExtractor<E>>,
-) -> Result<Json<Vec<MirakurunProgram>>, Error>
+) -> Result<Response, Error>
 where
     E: Call<epg::QueryProgramsReader>,
     E: Call<epg::QueryServices>,
 {
     let services = epg.call(epg::QueryServices).await?;
     let reader = epg.call(epg::QueryProgramsReader).await?;
-    let mut result = vec![];
-    for programs in reader.read(services.keys().copied().collect()).await? {
-        result.reserve(programs.len());
-        result.extend(programs.values().cloned().map(MirakurunProgram::from));
-    }
-    Ok(result.into())
+    let json = reader.read_json(services.keys().copied().collect()).await?;
+    Ok(json_response(json))
 }
 
 /// Gets a TV program.
@@ -75,14 +71,20 @@ pub(super) async fn get<E, O>(
     State(OnairProgramManagerExtractor(onair_manager)): State<OnairProgramManagerExtractor<O>>,
     user_agent: Option<TypedHeader<UserAgent>>,
     Path(program_id): Path<ProgramId>,
-) -> Result<Json<MirakurunProgram>, Error>
+) -> Result<Response, Error>
 where
     E: Call<epg::QueryProgram>,
+    E: Call<epg::QueryProgramsReader>,
     O: Call<onair::QueryOnairProgram>,
 {
+    if !is_epgstation(&user_agent) {
+        let reader = epg.call(epg::QueryProgramsReader).await?;
+        return Ok(json_response(reader.read_program_json(program_id).await?));
+    }
+
     let mut program = epg.call(epg::QueryProgram { program_id }).await??;
 
-    if is_epgstation(&user_agent) {
+    {
         let msg = onair::QueryOnairProgram {
             service_id: program_id.into(),
         };
@@ -100,7 +102,7 @@ where
         }
     }
 
-    Ok(Json(program.into()))
+    Ok(Json(MirakurunProgram::from(program)).into_response())
 }
 
 fn is_epgstation(user_agent: &Option<TypedHeader<UserAgent>>) -> bool {

@@ -37,6 +37,7 @@ use crate::tuner::*;
 use eit_feeder::EitFeeder;
 use job::JobManager;
 use store::Changes;
+use store::JsonArray;
 use store::SegmentKey;
 use store::Store;
 
@@ -788,6 +789,39 @@ impl ProgramsReader {
             programs,
             store: None,
         }
+    }
+
+    /// Returns the JSON array of the programs of the services in the order of `service_ids`.
+    pub async fn read_json(self, service_ids: Vec<ServiceId>) -> Result<Vec<u8>, Error> {
+        match self.store {
+            Some(store) => Ok(store
+                .programs_json(service_ids, self.programs)
+                .await
+                .map_err(anyhow::Error::from)?),
+            None => {
+                let mut json = JsonArray::new();
+                for programs in service_ids.iter().filter_map(|id| self.programs.get(id)) {
+                    for program in programs.values() {
+                        json.push(&store::program_json(program)?);
+                    }
+                }
+                Ok(json.finish())
+            }
+        }
+    }
+
+    /// Returns the JSON of the program.
+    pub async fn read_program_json(self, program_id: ProgramId) -> Result<Vec<u8>, Error> {
+        let (service_id, eid) = program_id.into();
+        let json = match (self.programs.get(&service_id), self.store) {
+            (Some(programs), _) => programs.get(&eid).map(store::program_json).transpose()?,
+            (None, Some(store)) => store
+                .program_json(program_id)
+                .await
+                .map_err(anyhow::Error::from)?,
+            (None, None) => None,
+        };
+        json.ok_or(Error::ProgramNotFound)
     }
 
     /// Returns the programs of each service in the order of `service_ids`.
@@ -1704,6 +1738,20 @@ mod tests {
         epg.flush_schedule(id).await;
         let programs = epg.programs_of(id).await.unwrap();
         assert!(programs.keys().copied().eq([2.into(), 3.into()]));
+        // The read model is the same as the one made from the programs.
+        let reader = ProgramsReader {
+            programs: Default::default(),
+            store: epg.store.clone(),
+        };
+        let expected = programs
+            .values()
+            .cloned()
+            .map(crate::models::MirakurunProgram::from)
+            .collect_vec();
+        assert_eq!(
+            reader.read_json(vec![id]).await.unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
         assert_matches!(epg.find_program(program_id).await, Ok(program) => {
             assert_eq!(program.duration, Some(Duration::minutes(45)));
         });
