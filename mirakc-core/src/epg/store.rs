@@ -119,17 +119,25 @@ impl Store {
     }
 
     pub async fn programs(&self, service_id: ServiceId) -> Result<IndexMap<Eid, EpgProgram>> {
+        self.db.read(move |tx| read_programs(tx, service_id)).await
+    }
+
+    /// The programs of the services in the order of `service_ids`, read in one transaction.  The
+    /// programs in `unsaved` are returned instead of those in the database.
+    pub async fn programs_of_services(
+        &self,
+        service_ids: Vec<ServiceId>,
+        unsaved: HashMap<ServiceId, Arc<IndexMap<Eid, EpgProgram>>>,
+    ) -> Result<Vec<Arc<IndexMap<Eid, EpgProgram>>>> {
         self.db
             .read(move |tx| {
-                let mut stmt =
-                    tx.prepare("SELECT data FROM programs WHERE service_id = ?1 ORDER BY seq")?;
-                let mut rows = stmt.query([service_id.value() as i64])?;
-                let mut programs = IndexMap::new();
-                while let Some(row) = rows.next()? {
-                    let program = parse_program(row.get_ref(0)?.as_str()?)?;
-                    programs.insert(program.id.eid(), program);
-                }
-                Ok(programs)
+                service_ids
+                    .iter()
+                    .map(|service_id| match unsaved.get(service_id) {
+                        Some(programs) => Ok(programs.clone()),
+                        None => read_programs(tx, *service_id).map(Arc::new),
+                    })
+                    .collect()
             })
             .await
     }
@@ -227,6 +235,20 @@ impl Store {
             })
             .await
     }
+}
+
+fn read_programs(
+    tx: &Transaction<'_>,
+    service_id: ServiceId,
+) -> rusqlite::Result<IndexMap<Eid, EpgProgram>> {
+    let mut stmt = tx.prepare("SELECT data FROM programs WHERE service_id = ?1 ORDER BY seq")?;
+    let mut rows = stmt.query([service_id.value() as i64])?;
+    let mut programs = IndexMap::new();
+    while let Some(row) = rows.next()? {
+        let program = parse_program(row.get_ref(0)?.as_str()?)?;
+        programs.insert(program.id.eid(), program);
+    }
+    Ok(programs)
 }
 
 // Only the programs which differ from the saved ones are written.

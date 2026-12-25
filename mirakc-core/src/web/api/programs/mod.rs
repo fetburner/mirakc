@@ -26,13 +26,13 @@ pub(super) async fn list<E>(
     State(EpgExtractor(epg)): State<EpgExtractor<E>>,
 ) -> Result<Json<Vec<MirakurunProgram>>, Error>
 where
-    E: Call<epg::QueryPrograms>,
+    E: Call<epg::QueryProgramsReader>,
     E: Call<epg::QueryServices>,
 {
     let services = epg.call(epg::QueryServices).await?;
+    let reader = epg.call(epg::QueryProgramsReader).await?;
     let mut result = vec![];
-    for &service_id in services.keys() {
-        let programs = epg.call(epg::QueryPrograms { service_id }).await??;
+    for programs in reader.read(services.keys().copied().collect()).await? {
         result.reserve(programs.len());
         result.extend(programs.values().cloned().map(MirakurunProgram::from));
     }

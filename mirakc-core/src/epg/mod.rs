@@ -749,6 +749,65 @@ where
     }
 }
 
+// query programs of many services
+
+#[derive(Message)]
+#[reply(ProgramsReader)]
+pub struct QueryProgramsReader;
+
+#[async_trait]
+impl<T> Handler<QueryProgramsReader> for Epg<T>
+where
+    T: Clone + Send + Sync + 'static,
+    T: Call<StartStreaming>,
+    T: TriggerFactory<StopStreaming>,
+{
+    async fn handle(
+        &mut self,
+        _msg: QueryProgramsReader,
+        _ctx: &mut Context<Self>,
+    ) -> <QueryProgramsReader as Message>::Reply {
+        tracing::debug!(msg.name = "QueryProgramsReader");
+        ProgramsReader {
+            programs: self.programs.clone(),
+            store: self.store.clone(),
+        }
+    }
+}
+
+/// Reads programs outside the actor, which doesn't have to wait for the database.
+pub struct ProgramsReader {
+    // The programs which are not in the database.
+    programs: HashMap<ServiceId, Arc<IndexMap<Eid, EpgProgram>>>,
+    store: Option<Store>,
+}
+
+impl ProgramsReader {
+    pub fn in_memory(programs: HashMap<ServiceId, Arc<IndexMap<Eid, EpgProgram>>>) -> Self {
+        ProgramsReader {
+            programs,
+            store: None,
+        }
+    }
+
+    /// Returns the programs of each service in the order of `service_ids`.
+    pub async fn read(
+        self,
+        service_ids: Vec<ServiceId>,
+    ) -> Result<Vec<Arc<IndexMap<Eid, EpgProgram>>>, Error> {
+        match self.store {
+            Some(store) => Ok(store
+                .programs_of_services(service_ids, self.programs)
+                .await
+                .map_err(anyhow::Error::from)?),
+            None => Ok(service_ids
+                .iter()
+                .map(|service_id| self.programs.get(service_id).cloned().unwrap_or_default())
+                .collect()),
+        }
+    }
+}
+
 // query program
 
 #[derive(Message)]

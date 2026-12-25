@@ -111,6 +111,28 @@ impl Call<QueryPrograms> for EpgStub {
 }
 
 #[async_trait]
+impl Call<QueryProgramsReader> for EpgStub {
+    async fn call(
+        &self,
+        _msg: QueryProgramsReader,
+    ) -> actlet::Result<<QueryProgramsReader as Message>::Reply> {
+        // The same programs as `QueryPrograms` returns.
+        let mut programs = std::collections::HashMap::new();
+        for service_id in self.call(QueryServices).await?.keys() {
+            if let Ok(service_programs) = self
+                .call(QueryPrograms {
+                    service_id: *service_id,
+                })
+                .await?
+            {
+                programs.insert(*service_id, service_programs);
+            }
+        }
+        Ok(ProgramsReader::in_memory(programs))
+    }
+}
+
+#[async_trait]
 impl Call<QueryProgram> for EpgStub {
     async fn call(&self, msg: QueryProgram) -> actlet::Result<<QueryProgram as Message>::Reply> {
         match msg.program_id.eid().value() {

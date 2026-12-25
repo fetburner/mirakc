@@ -129,14 +129,16 @@ pub(super) async fn programs<E>(
     Path(service_id): Path<ServiceId>,
 ) -> Result<Json<Vec<MirakurunProgram>>, Error>
 where
-    E: Call<epg::QueryPrograms>,
+    E: Call<epg::QueryProgramsReader>,
     E: Call<epg::QueryService>,
 {
     let _service = epg.call(epg::QueryService { service_id }).await??;
-    let programs = epg
-        .call(epg::QueryPrograms { service_id })
-        .await??
-        .values()
+    let reader = epg.call(epg::QueryProgramsReader).await?;
+    let programs = reader
+        .read(vec![service_id])
+        .await?
+        .iter()
+        .flat_map(|programs| programs.values())
         .cloned()
         .map(MirakurunProgram::from)
         .collect_vec();

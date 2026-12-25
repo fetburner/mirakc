@@ -58,6 +58,7 @@ where
     E: Call<crate::epg::QueryClock>,
     E: Call<crate::epg::QueryProgram>,
     E: Call<crate::epg::QueryPrograms>,
+    E: Call<crate::epg::QueryProgramsReader>,
     E: Call<crate::epg::QueryService>,
     E: Call<crate::epg::QueryServices>,
     R: Clone + Send + Sync + 'static,
