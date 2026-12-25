@@ -1,0 +1,107 @@
+{"scenario": "schedule/add/write-enospc", "verdict": "ok", "details": [], "seconds": 4.2}
+{"scenario": "schedule/add/write-eio", "verdict": "ok", "details": [], "seconds": 4.1}
+{"scenario": "schedule/add/fsync-enospc", "verdict": "ok", "details": [], "seconds": 4.1}
+{"scenario": "schedule/add/fsync-eio", "verdict": "ok", "details": [], "seconds": 4.1}
+{"scenario": "schedule/add/rename-enospc", "verdict": "not-applicable", "details": ["SQLite does not replace files by rename"], "seconds": 2.7}
+{"scenario": "schedule/add/rename-eio", "verdict": "not-applicable", "details": ["SQLite does not replace files by rename"], "seconds": 2.7}
+{"scenario": "schedule/delete/write-enospc", "verdict": "ok", "details": [], "seconds": 4.1}
+{"scenario": "schedule/delete/write-eio", "verdict": "ok", "details": [], "seconds": 4.2}
+{"scenario": "schedule/delete/fsync-enospc", "verdict": "ok", "details": [], "seconds": 4.1}
+{"scenario": "schedule/delete/fsync-eio", "verdict": "ok", "details": [], "seconds": 4.1}
+{"scenario": "schedule/delete/rename-enospc", "verdict": "not-applicable", "details": ["SQLite does not replace files by rename"], "seconds": 2.6}
+{"scenario": "schedule/delete/rename-eio", "verdict": "not-applicable", "details": ["SQLite does not replace files by rename"], "seconds": 2.6}
+{"scenario": "schedule/clear/write-enospc", "verdict": "ok", "details": [], "seconds": 4.1}
+{"scenario": "schedule/clear/write-eio", "verdict": "ok", "details": [], "seconds": 4.1}
+{"scenario": "schedule/clear/fsync-enospc", "verdict": "ok", "details": [], "seconds": 4.1}
+{"scenario": "schedule/clear/fsync-eio", "verdict": "ok", "details": [], "seconds": 4.1}
+{"scenario": "schedule/clear/rename-enospc", "verdict": "not-applicable", "details": ["SQLite does not replace files by rename"], "seconds": 2.6}
+{"scenario": "schedule/clear/rename-eio", "verdict": "not-applicable", "details": ["SQLite does not replace files by rename"], "seconds": 2.6}
+{"scenario": "schedule/delete-tag/write-enospc", "verdict": "ok", "details": [], "seconds": 4.2}
+{"scenario": "schedule/delete-tag/write-eio", "verdict": "ok", "details": [], "seconds": 4.2}
+{"scenario": "schedule/delete-tag/fsync-enospc", "verdict": "ok", "details": [], "seconds": 4.1}
+{"scenario": "schedule/delete-tag/fsync-eio", "verdict": "ok", "details": [], "seconds": 4.1}
+{"scenario": "schedule/delete-tag/rename-enospc", "verdict": "not-applicable", "details": ["SQLite does not replace files by rename"], "seconds": 2.6}
+{"scenario": "schedule/delete-tag/rename-eio", "verdict": "not-applicable", "details": ["SQLite does not replace files by rename"], "seconds": 2.7}
+{"scenario": "schedule/delete-history/write-enospc", "verdict": "ok", "details": [], "seconds": 4.1}
+{"scenario": "schedule/delete-history/write-eio", "verdict": "ok", "details": [], "seconds": 4.1}
+{"scenario": "schedule/delete-history/fsync-enospc", "verdict": "ok", "details": [], "seconds": 4.1}
+{"scenario": "schedule/delete-history/fsync-eio", "verdict": "ok", "details": [], "seconds": 4.1}
+{"scenario": "schedule/delete-history/rename-enospc", "verdict": "not-applicable", "details": ["SQLite does not replace files by rename"], "seconds": 2.6}
+{"scenario": "schedule/delete-history/rename-eio", "verdict": "not-applicable", "details": ["SQLite does not replace files by rename"], "seconds": 2.6}
+{"scenario": "schedule-kill/add/before-write", "verdict": "ok", "details": [], "seconds": 4.1}
+{"scenario": "schedule-kill/add/before-rename", "verdict": "ok", "details": [], "seconds": 4.1}
+{"scenario": "schedule-kill/add/after-rename", "verdict": "ok", "details": [], "seconds": 14.2}
+{"scenario": "schedule-kill/delete/before-write", "verdict": "ok", "details": [], "seconds": 4.1}
+{"scenario": "schedule-kill/delete/before-rename", "verdict": "ok", "details": [], "seconds": 4.1}
+{"scenario": "schedule-kill/delete/after-rename", "verdict": "ok", "details": [], "seconds": 14.2}
+{"scenario": "schedule-kill/clear/before-write", "verdict": "ok", "details": [], "seconds": 4.1}
+{"scenario": "schedule-kill/clear/before-rename", "verdict": "ok", "details": [], "seconds": 4.1}
+{"scenario": "schedule-kill/clear/after-rename", "verdict": "ok", "details": [], "seconds": 14.2}
+{"scenario": "schedule-kill/delete-tag/before-write", "verdict": "ok", "details": [], "seconds": 4.2}
+{"scenario": "schedule-kill/delete-tag/before-rename", "verdict": "ok", "details": [], "seconds": 4.2}
+{"scenario": "schedule-kill/delete-tag/after-rename", "verdict": "ok", "details": [], "seconds": 14.2}
+{"scenario": "schedule-kill/delete-history/before-write", "verdict": "ok", "details": [], "seconds": 4.2}
+{"scenario": "schedule-kill/delete-history/before-rename", "verdict": "ok", "details": [], "seconds": 4.1}
+{"scenario": "schedule-kill/delete-history/after-rename", "verdict": "ok", "details": [], "seconds": 14.1}
+{"scenario": "record-start/fsync-enospc", "verdict": "ok", "details": [], "seconds": 4.7}
+{"scenario": "record-start/fsync-eio", "verdict": "ok", "details": [], "seconds": 4.7}
+{"scenario": "record-start/rename-enospc", "verdict": "not-applicable", "details": ["SQLite does not replace files by rename"], "seconds": 2.7}
+{"scenario": "record-start/rename-eio", "verdict": "not-applicable", "details": ["SQLite does not replace files by rename"], "seconds": 2.7}
+{"scenario": "record-stop/fsync-enospc", "verdict": "ok", "details": [], "seconds": 5.9}
+{"scenario": "record-stop/fsync-eio", "verdict": "ok", "details": [], "seconds": 5.9}
+{"scenario": "record-stop/rename-enospc", "verdict": "not-applicable", "details": ["SQLite does not replace files by rename"], "seconds": 2.9}
+{"scenario": "record-stop/rename-eio", "verdict": "not-applicable", "details": ["SQLite does not replace files by rename"], "seconds": 2.9}
+{"scenario": "record-stop-kill/record/before-write", "verdict": "ok", "details": [], "seconds": 4.4}
+{"scenario": "record-stop-kill/record/before-rename", "verdict": "ok", "details": [], "seconds": 4.4}
+{"scenario": "record-stop-kill/record/after-rename", "verdict": "ok", "details": [], "seconds": 14.4}
+{"scenario": "record-stop-kill/schedules/before-write", "verdict": "ok", "details": [], "seconds": 4.3}
+{"scenario": "record-stop-kill/schedules/before-rename", "verdict": "ok", "details": [], "seconds": 4.3}
+{"scenario": "record-stop-kill/schedules/after-rename", "verdict": "ok", "details": [], "seconds": 14.4}
+{"scenario": "record-start-kill/record", "verdict": "ok", "details": [], "seconds": 4.2}
+{"scenario": "record-start-kill/schedules/before-write", "verdict": "ok", "details": [], "seconds": 4.1}
+{"scenario": "record-start-kill/schedules/before-rename", "verdict": "ok", "details": [], "seconds": 4.1}
+{"scenario": "record-start-kill/schedules/after-rename", "verdict": "ok", "details": [], "seconds": 14.2}
+{"scenario": "recording-process-death", "verdict": "ok", "details": [], "seconds": 4.4}
+{"scenario": "record-failure/none", "verdict": "ok", "details": [], "seconds": 4.8}
+{"scenario": "record-failure/fsync-enospc", "verdict": "ok", "details": [], "seconds": 9.8}
+{"scenario": "record-failure/fsync-eio", "verdict": "ok", "details": [], "seconds": 9.7}
+{"scenario": "record-failure/rename-enospc", "verdict": "not-applicable", "details": ["SQLite does not replace files by rename"], "seconds": 2.7}
+{"scenario": "record-failure/rename-eio", "verdict": "not-applicable", "details": ["SQLite does not replace files by rename"], "seconds": 2.7}
+{"scenario": "rescheduling", "verdict": "ok", "details": [], "seconds": 5.1}
+{"scenario": "sse-reconnect", "verdict": "ok", "details": [], "seconds": 5.4}
+{"scenario": "record-remove/eio", "verdict": "ok", "details": [], "seconds": 2.6}
+{"scenario": "record-remove/enospc", "verdict": "ok", "details": [], "seconds": 2.7}
+{"scenario": "record-purge/content-eio", "verdict": "ok", "details": [], "seconds": 2.7}
+{"scenario": "record-purge/record-eio", "verdict": "ok", "details": [], "seconds": 2.7}
+{"scenario": "record-purge-kill/content", "verdict": "ok", "details": [], "seconds": 4.1}
+{"scenario": "record-purge-kill/record", "verdict": "ok", "details": [], "seconds": 4.1}
+{"scenario": "record-without-content", "verdict": "ok", "details": [], "seconds": 2.6}
+{"scenario": "content-without-record", "verdict": "ok", "details": [], "seconds": 2.6}
+{"scenario": "sha256-remove", "verdict": "ok", "details": [], "seconds": 4.8}
+{"scenario": "sha256-save/write-enospc", "verdict": "ok", "details": [], "seconds": 16.0}
+{"scenario": "sha256-save/write-eio", "verdict": "ok", "details": [], "seconds": 15.8}
+{"scenario": "sha256-save/fsync-enospc", "verdict": "ok", "details": [], "seconds": 16.6}
+{"scenario": "sha256-save/fsync-eio", "verdict": "ok", "details": [], "seconds": 15.9}
+{"scenario": "sha256-save/rename-enospc", "verdict": "not-applicable", "details": ["SQLite does not replace files by rename"], "seconds": 3.8}
+{"scenario": "sha256-save/rename-eio", "verdict": "not-applicable", "details": ["SQLite does not replace files by rename"], "seconds": 3.9}
+{"scenario": "sha256-kill", "verdict": "ok", "details": [], "seconds": 3.9}
+{"scenario": "epg-save/write-enospc", "verdict": "ok", "details": [], "seconds": 5.7}
+{"scenario": "epg-save/write-eio", "verdict": "ok", "details": [], "seconds": 6.0}
+{"scenario": "epg-save/fsync-enospc", "verdict": "ok", "details": [], "seconds": 6.0}
+{"scenario": "epg-save/fsync-eio", "verdict": "ok", "details": [], "seconds": 6.0}
+{"scenario": "epg-save/rename-enospc", "verdict": "ok", "details": [], "seconds": 6.0}
+{"scenario": "epg-save/rename-eio", "verdict": "ok", "details": [], "seconds": 6.0}
+{"scenario": "epg-save-kill/before-write", "verdict": "ok", "details": [], "seconds": 4.5}
+{"scenario": "epg-save-kill/before-rename", "verdict": "ok", "details": [], "seconds": 3.0}
+{"scenario": "epg-save-kill/after-rename", "verdict": "ok", "details": [], "seconds": 13.5}
+{"scenario": "eit-garbage", "verdict": "ok", "details": [], "seconds": 8.4}
+{"scenario": "corrupt-schedules", "verdict": "ok", "details": [], "seconds": 2.7}
+{"scenario": "database/wal-left", "verdict": "ok", "details": [], "seconds": 4.1}
+{"scenario": "database/checkpoint-kill/write", "verdict": "ok", "details": [], "seconds": 4.1}
+{"scenario": "database/checkpoint-kill/sync", "verdict": "ok", "details": [], "seconds": 4.1}
+{"scenario": "database/corrupt/header", "verdict": "ok", "details": [], "seconds": 5.3}
+{"scenario": "database/corrupt/page", "verdict": "ok", "details": [], "seconds": 5.2}
+{"scenario": "sqlite-example/write-enospc", "verdict": "ok", "details": [], "seconds": 0.2}
+{"scenario": "sqlite-example/fsync-eio", "verdict": "ok", "details": [], "seconds": 0.2}
+{"scenario": "sqlite-example/kill-before-sync", "verdict": "ok", "details": [], "seconds": 0.2}
+{"scenario": "sqlite-example/kill-after-commit", "verdict": "ok", "details": [], "seconds": 0.2}
