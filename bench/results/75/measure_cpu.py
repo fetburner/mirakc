@@ -52,4 +52,7 @@ try:
         last = now
 finally:
     server.stop()
-print(f"CPU ms per job: {sorted(cpu)[len(cpu) // 2]:.0f} {sorted(cpu)}")
+# The database with its WAL, or the files which replace it.
+size = sum(p.stat().st_size for p in (root / "cache").rglob("*")
+           if p.is_file() and (p.name.startswith("epg.sqlite3") or "epg-files" in p.parts))
+print(f"CPU ms per job: {sorted(cpu)[len(cpu) // 2]:.0f} {sorted(cpu)}, stored EPG {size / 1e6:.1f} MB")
