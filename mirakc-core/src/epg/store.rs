@@ -77,12 +77,16 @@ pub(super) struct Changes {
 #[derive(Clone)]
 pub(super) struct Store {
     db: Database,
+    // Reads many services, which takes long, on its own thread so that the other reads don't have
+    // to wait for it.
+    bulk: Database,
 }
 
 impl Store {
     pub fn open(path: &Path, config: &SqliteConfig) -> Result<Self> {
         let db = Database::open_with(path, config, migrate)?;
-        Ok(Store { db })
+        let bulk = Database::open_with(path, config, migrate)?;
+        Ok(Store { db, bulk })
     }
 
     /// Whether `schedules.json` has been imported, or there was nothing to import.
@@ -133,7 +137,7 @@ impl Store {
         service_ids: Vec<ServiceId>,
         unsaved: HashMap<ServiceId, Arc<IndexMap<Eid, EpgProgram>>>,
     ) -> Result<Vec<Arc<IndexMap<Eid, EpgProgram>>>> {
-        self.db
+        self.bulk
             .read(move |tx| {
                 service_ids
                     .iter()
@@ -154,26 +158,30 @@ impl Store {
         service_ids: Vec<ServiceId>,
         unsaved: HashMap<ServiceId, Arc<IndexMap<Eid, EpgProgram>>>,
     ) -> Result<Vec<u8>> {
-        self.db
-            .read(move |tx| {
-                let mut json = JsonArray::new();
-                let mut stmt =
-                    tx.prepare("SELECT api FROM programs WHERE service_id = ?1 ORDER BY seq")?;
-                for service_id in service_ids.iter() {
-                    if let Some(programs) = unsaved.get(service_id) {
-                        for program in programs.values() {
-                            json.push(&program_json(program).map_err(to_sql_error)?);
-                        }
-                        continue;
+        let db = if service_ids.len() > 1 {
+            &self.bulk
+        } else {
+            &self.db
+        };
+        db.read(move |tx| {
+            let mut json = JsonArray::new();
+            let mut stmt =
+                tx.prepare("SELECT api FROM programs WHERE service_id = ?1 ORDER BY seq")?;
+            for service_id in service_ids.iter() {
+                if let Some(programs) = unsaved.get(service_id) {
+                    for program in programs.values() {
+                        json.push(&program_json(program).map_err(to_sql_error)?);
                     }
-                    let mut rows = stmt.query([service_id.value() as i64])?;
-                    while let Some(row) = rows.next()? {
-                        json.push(row.get_ref(0)?.as_str()?.as_bytes());
-                    }
+                    continue;
                 }
-                Ok(json.finish())
-            })
-            .await
+                let mut rows = stmt.query([service_id.value() as i64])?;
+                while let Some(row) = rows.next()? {
+                    json.push(row.get_ref(0)?.as_str()?.as_bytes());
+                }
+            }
+            Ok(json.finish())
+        })
+        .await
     }
 
     pub async fn program_json(&self, program_id: ProgramId) -> Result<Option<Vec<u8>>> {
