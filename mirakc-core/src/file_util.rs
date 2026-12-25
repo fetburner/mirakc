@@ -1,4 +1,6 @@
 use std::ffi::OsStr;
+use std::fs::File;
+use std::io::BufWriter;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
@@ -26,6 +28,23 @@ where
     save_data(&buf, path)
 }
 
+/// Serializes `data` into the file at `path` without building the whole JSON in memory.
+///
+/// Use this for large data.  The file is replaced in the same way as [`save_data`], and it's left
+/// as it is if the serialization fails.
+pub fn save_json_streamed<D, P>(data: D, path: P) -> bool
+where
+    D: Serialize,
+    P: AsRef<Path>,
+    P: std::fmt::Debug,
+{
+    replace_file(path, |file| {
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        serde_json::to_writer(&mut writer, &data)?;
+        writer.flush()
+    })
+}
+
 /// Replaces the file at `path` with `data`.
 ///
 /// `true` is returned only when the new file is expected to survive a power failure.  The file is
@@ -47,6 +66,16 @@ where
     P: AsRef<Path>,
     P: std::fmt::Debug,
 {
+    replace_file(path, |file| file.write_all(data))
+}
+
+/// Replaces the file at `path` with what `write` writes.  See [`save_data`].
+fn replace_file<P, F>(path: P, write: F) -> bool
+where
+    P: AsRef<Path>,
+    P: std::fmt::Debug,
+    F: FnOnce(&mut File) -> std::io::Result<()>,
+{
     // Write the data to a temporal file called <path>.new.
     let new_path = append_extension(&path, "new");
     {
@@ -60,13 +89,9 @@ where
                 return false;
             }
         };
-        match file.write_all(data) {
+        match write(&mut file) {
             Ok(_) => {
-                tracing::debug!(
-                    nwritten = data.len(),
-                    ?path,
-                    "Wrote data to <path>.new file"
-                );
+                tracing::debug!(?path, "Wrote data to <path>.new file");
             }
             Err(err) => {
                 tracing::error!(%err, ?path, "Failed to write data to <path>.new");
@@ -187,6 +212,32 @@ mod tests {
             assert!(data == b"bar");
         });
         assert!(!new_path.exists());
+    }
+
+    #[test]
+    fn test_save_json_streamed() {
+        struct FailsToSerialize;
+
+        impl Serialize for FailsToSerialize {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("injected"))
+            }
+        }
+
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("test.json");
+
+        assert!(save_json_streamed("foo", &path));
+        assert_matches!(std::fs::read_to_string(&path), Ok(data) => {
+            assert_eq!(data, r#""foo""#);
+        });
+
+        // A part larger than the buffer is written before the failure.
+        let data = ("x".repeat(100 * 1024), FailsToSerialize);
+        assert!(!save_json_streamed(data, &path));
+        assert_matches!(std::fs::read_to_string(&path), Ok(data) => {
+            assert_eq!(data, r#""foo""#);
+        });
     }
 
     #[test]
