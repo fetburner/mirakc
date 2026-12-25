@@ -3,6 +3,7 @@ mod eit_feeder;
 mod job;
 mod models;
 mod service_scanner;
+mod store;
 
 #[cfg(test)]
 pub(crate) mod stub;
@@ -11,6 +12,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fs::File;
 use std::io::BufReader;
+use std::path::Path;
 use std::sync::Arc;
 
 use actlet::prelude::*;
@@ -35,6 +37,9 @@ use crate::tuner::*;
 
 use eit_feeder::EitFeeder;
 use job::JobManager;
+use store::Changes;
+use store::SegmentKey;
+use store::Store;
 
 pub use clock_synchronizer::SyncClock;
 pub use models::AudioComponentDescriptor;
@@ -55,7 +60,11 @@ pub struct Epg<T> {
     // serialization using serde_json.  It's shared with the task which saves the schedules, and
     // is cloned only when it's changed while being saved.
     schedules: HashMap<ServiceId, Arc<EpgSchedule>>,
-    saving: Option<JoinHandle<()>>,
+    // `None` if `cache_dir` is not specified or the database cannot be used.
+    store: Option<Store>,
+    unsaved: Changes,
+    // Returns the changes which could not be saved.
+    saving: Option<JoinHandle<Changes>>,
 
     service_updated: EmitterRegistry<ServicesUpdated>,
     clocks_updated: EmitterRegistry<ClocksUpdated>,
@@ -70,6 +79,8 @@ impl<T> Epg<T> {
             services: Default::default(),
             clocks: Default::default(),
             schedules: Default::default(),
+            store: None,
+            unsaved: Default::default(),
             saving: None,
             service_updated: Default::default(),
             clocks_updated: Default::default(),
@@ -116,8 +127,14 @@ impl<T> Epg<T> {
 
         // Remove garbage.
         // clocks will be updated in update_clocks().
-        self.schedules
-            .retain(|service_id, _| self.services.contains_key(service_id));
+        let removed = &mut self.unsaved.removed;
+        self.schedules.retain(|service_id, _| {
+            let contained = self.services.contains_key(service_id);
+            if !contained {
+                removed.insert(*service_id);
+            }
+            contained
+        });
     }
 
     async fn update_clocks(
@@ -165,8 +182,18 @@ impl<T> Epg<T> {
 
     fn update_schedule(&mut self, section: EitSection) {
         let service_id = section.service_id();
-        self.schedules.entry(service_id).and_modify(move |sched| {
-            Arc::make_mut(sched).update(section);
+        let Some(sched) = self.schedules.get_mut(&service_id) else {
+            return;
+        };
+        // Most of the sections are the same as those of the previous collection.
+        if !sched.is_changed_by(&section) {
+            return;
+        }
+        let (unit, segment) = Arc::make_mut(sched).update(section);
+        self.unsaved.segments.insert(SegmentKey {
+            service_id,
+            unit,
+            segment,
         });
     }
 
@@ -246,34 +273,93 @@ impl<T> Epg<T> {
         Ok(())
     }
 
-    fn load_schedules(&mut self) -> Result<(), Error> {
-        let today = Jst::today();
-        if let Some(ref cache_dir) = self.config.epg.cache_dir {
-            let json_path = cache_dir.join("schedules.json");
-            tracing::debug!(path = %json_path.display(), "Loading schedules...");
-            let reader = BufReader::new(File::open(&json_path)?);
-            let schedules: Vec<(ServiceId, Arc<EpgSchedule>)> = serde_json::from_reader(reader)?;
-            // Drop a clock if the service ID of the clock is not contained in `self::services`.
-            let iter = schedules
-                .into_iter()
-                .filter(|(service_id, _)| {
-                    let contained = self.services.contains_key(service_id);
-                    if !contained {
-                        tracing::debug!(
-                            service.id = %service_id,
-                            "Drop schedule for missing service"
-                        );
-                    }
-                    contained
-                })
-                .map(|(service_id, mut sched)| {
-                    Arc::make_mut(&mut sched).update_start_index(today);
-                    (service_id, sched)
-                });
-            self.schedules = HashMap::from_iter(iter);
-            tracing::info!(schedules.len = self.schedules.len(), "Loaded schedules");
+    async fn load_schedules(&mut self) -> Result<(), Error> {
+        let Some(cache_dir) = self.config.epg.cache_dir.clone() else {
+            return Ok(());
+        };
+        let path = cache_dir.join("epg.sqlite3");
+        let schedules = match self.open_store(&path).await {
+            Ok(schedules) => schedules,
+            Err(err) => {
+                tracing::warn!(%err, ?path, "Remove the database, which cannot be read");
+                self.store = None;
+                remove_database(&path);
+                self.open_store(&path).await.map_err(anyhow::Error::from)?
+            }
+        };
+
+        let imported = match self.store {
+            Some(ref store) => store.is_imported().await.map_err(anyhow::Error::from)?,
+            None => true,
+        };
+        let schedules = if imported {
+            schedules
+        } else {
+            self.import_schedules(&cache_dir.join("schedules.json"))
+        };
+
+        self.set_schedules(schedules);
+        if !imported {
+            self.save_schedules().await;
         }
+        tracing::info!(schedules.len = self.schedules.len(), "Loaded schedules");
         Ok(())
+    }
+
+    async fn open_store(
+        &mut self,
+        path: &Path,
+    ) -> Result<HashMap<ServiceId, Arc<EpgSchedule>>, crate::sqlite::Error> {
+        let store = Store::open(path, &self.config.epg.sqlite)?;
+        let schedules = store.load().await?;
+        self.store = Some(store);
+        Ok(schedules)
+    }
+
+    // The file of the configurations which don't use the database.  It's not updated any more.
+    fn import_schedules(&mut self, path: &Path) -> HashMap<ServiceId, Arc<EpgSchedule>> {
+        let result = File::open(path).map_err(Error::from).and_then(|file| {
+            let reader = BufReader::new(file);
+            let schedules: Vec<(ServiceId, Arc<EpgSchedule>)> = serde_json::from_reader(reader)?;
+            Ok(schedules)
+        });
+        match result {
+            Ok(schedules) => {
+                tracing::info!(?path, schedules.len = schedules.len(), "Import schedules");
+                for (service_id, schedule) in schedules.iter() {
+                    self.unsaved
+                        .segments
+                        .extend(schedule.segment_keys(*service_id));
+                }
+                schedules.into_iter().collect()
+            }
+            Err(err) => {
+                tracing::warn!(%err, ?path, "Nothing to import");
+                Default::default()
+            }
+        }
+    }
+
+    fn set_schedules(&mut self, schedules: HashMap<ServiceId, Arc<EpgSchedule>>) {
+        let today = Jst::today();
+        self.schedules = schedules
+            .into_iter()
+            .filter(|(service_id, _)| {
+                let contained = self.services.contains_key(service_id);
+                if !contained {
+                    tracing::debug!(
+                        service.id = %service_id,
+                        "Drop schedule for missing service"
+                    );
+                    self.unsaved.removed.insert(*service_id);
+                }
+                contained
+            })
+            .map(|(service_id, mut sched)| {
+                Arc::make_mut(&mut sched).update_start_index(today);
+                (service_id, sched)
+            })
+            .collect();
     }
 
     fn save_services(&self) {
@@ -306,34 +392,48 @@ impl<T> Epg<T> {
         }
     }
 
-    // Serializing and syncing the schedules take a long time, so they are done on a blocking
-    // thread in order not to delay other messages.
+    // Serializing and committing the segments are done in another task in order not to delay
+    // other messages.
     async fn save_schedules(&mut self) {
-        // `<path>.new` must not be written by two savings at the same time.
+        // What the previous saving could not save is saved again.
         self.wait_for_saving().await;
 
-        if let Some(ref cache_dir) = self.config.epg.cache_dir {
-            let json_path = cache_dir.join("schedules.json");
-            let schedules = self
-                .schedules
-                .iter()
-                .map(|(service_id, sched)| (*service_id, sched.clone()))
-                .collect_vec();
-            self.saving = Some(tokio::task::spawn_blocking(move || {
-                // Serialize as a list of tuples.  See `save_services()`.
-                if file_util::save_json_streamed(&schedules, json_path) {
-                    tracing::info!(schedules.len = schedules.len(), "Saved schedules");
-                } else {
-                    tracing::error!("Failed to save schedules");
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let changes = std::mem::take(&mut self.unsaved);
+        let schedules: HashMap<_, _> = changes
+            .segments
+            .iter()
+            .map(|key| key.service_id)
+            .unique()
+            .filter_map(|service_id| {
+                let sched = self.schedules.get(&service_id)?;
+                Some((service_id, sched.clone()))
+            })
+            .collect();
+        self.saving = Some(tokio::spawn(async move {
+            let segments = changes.segments.iter().copied().collect_vec();
+            let removed = changes.removed.iter().copied().collect_vec();
+            let num_segments = segments.len();
+            match store.save(schedules, segments, removed).await {
+                Ok(()) => {
+                    tracing::info!(segments.len = num_segments, "Saved schedules");
+                    Changes::default()
                 }
-            }));
-        }
+                Err(err) => {
+                    tracing::error!(%err, "Failed to save schedules");
+                    changes
+                }
+            }
+        }));
     }
 
     async fn wait_for_saving(&mut self) {
         if let Some(saving) = self.saving.take() {
-            if let Err(err) = saving.await {
-                tracing::error!(%err, "Failed to save schedules");
+            match saving.await {
+                Ok(failed) => self.unsaved.merge(failed),
+                Err(err) => tracing::error!(%err, "Failed to save schedules"),
             }
         }
     }
@@ -361,7 +461,7 @@ where
         if let Err(err) = self.load_clocks() {
             tracing::warn!(%err, "Failed to load clocks");
         }
-        if let Err(err) = self.load_schedules() {
+        if let Err(err) = self.load_schedules().await {
             tracing::warn!(%err, "Failed to load schedules");
         }
         self.collect_programs();
@@ -855,6 +955,19 @@ pub struct ProgramsUpdated {
     pub service_id: ServiceId,
 }
 
+// Removes an SQLite database together with its journals.
+fn remove_database(path: &Path) {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        if let Err(err) = std::fs::remove_file(&name) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(%err, ?name, "Failed to remove");
+            }
+        }
+    }
+}
+
 // EpgSchedule holds sections of H-EIT[schedule basic] and H-EIT[schedule extended]
 // for a particular service.  See ARIB TR-B14 for details.
 #[derive(Clone, Deserialize, Serialize)]
@@ -907,9 +1020,36 @@ impl EpgSchedule {
         }
     }
 
-    fn update(&mut self, section: EitSection) {
-        let i = (self.start_index + section.unit_index()) % Self::MAX_DAYS;
+    fn unit_of(&self, section: &EitSection) -> usize {
+        (self.start_index + section.unit_index()) % Self::MAX_DAYS
+    }
+
+    fn is_changed_by(&self, section: &EitSection) -> bool {
+        let unit = &self.units[self.unit_of(section)];
+        unit.segments[section.segment_index_in_unit()].is_changed_by(section)
+    }
+
+    /// Returns the indexes of the unit and the segment which have been updated.
+    fn update(&mut self, section: EitSection) -> (usize, usize) {
+        let i = self.unit_of(&section);
+        let segment = section.segment_index_in_unit();
         self.units[i].update(section);
+        (i, segment)
+    }
+
+    /// The keys of the segments which have any section.
+    fn segment_keys(&self, service_id: ServiceId) -> impl Iterator<Item = SegmentKey> + '_ {
+        self.units.iter().enumerate().flat_map(move |(unit, u)| {
+            u.segments
+                .iter()
+                .enumerate()
+                .filter(|(_, segment)| !segment.is_empty())
+                .map(move |(segment, _)| SegmentKey {
+                    service_id,
+                    unit,
+                    segment,
+                })
+        })
     }
 
     fn collect_programs(&mut self) {
@@ -978,6 +1118,32 @@ impl EpgSegment {
             .iter()
             .filter_map(|section| section.as_ref())
             .find_map(|section| section.date())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.basic_sections
+            .iter()
+            .chain(self.extended_sections.iter())
+            .all(Option::is_none)
+    }
+
+    // Whether `update()` changes anything.
+    fn is_changed_by(&self, section: &EitSection) -> bool {
+        let sections = if section.is_basic() {
+            &self.basic_sections
+        } else {
+            &self.extended_sections
+        };
+        let n = section.last_section_index() + 1;
+        if sections.iter().skip(n).any(Option::is_some) {
+            return true;
+        }
+        match sections[section.section_index()] {
+            Some(ref current) => {
+                current.version != section.version_number || current.events != section.events
+            }
+            None => true,
+        }
     }
 
     fn update(&mut self, section: EitSection) {
@@ -1351,8 +1517,8 @@ mod tests {
     #[test(tokio::test)]
     async fn test_save_schedules_while_being_updated() {
         let temp_dir = tempfile::TempDir::new().unwrap();
-        let mut epg = create_epg_with_cache_dir(temp_dir.path());
         let id = ServiceId::from((1, 2));
+        let mut epg = create_epg_with_store(temp_dir.path(), id).await;
         epg.prepare_schedule(id, Jst::today());
         epg.update_schedule(create_eit_section(id, 1));
 
@@ -1360,7 +1526,7 @@ mod tests {
         // Changes during the saving are kept in memory and saved next time.
         epg.update_schedule(create_eit_section(id, 2));
         epg.wait_for_saving().await;
-        assert_eq!(saved_version(temp_dir.path()), 1);
+        assert_eq!(saved_version(temp_dir.path(), id).await, Some(1));
         assert_eq!(memory_version(&epg, id), 2);
 
         // A saving waits for the previous one.
@@ -1368,35 +1534,109 @@ mod tests {
         epg.update_schedule(create_eit_section(id, 3));
         epg.save_schedules().await;
         epg.wait_for_saving().await;
-        assert_eq!(saved_version(temp_dir.path()), 3);
+        assert_eq!(saved_version(temp_dir.path(), id).await, Some(3));
+    }
 
-        // The saved schedules are loaded after a restart.
-        let mut restarted = create_epg_with_cache_dir(temp_dir.path());
-        restarted.services = Arc::new(indexmap::indexmap! {
-            id => create_epg_service(id, ChannelType::GR),
-        });
-        assert_matches!(restarted.load_schedules(), Ok(()));
-        assert!(restarted.schedules.contains_key(&id));
+    #[test(tokio::test)]
+    async fn test_save_only_changed_segments() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let id = ServiceId::from((1, 2));
+        let mut epg = create_epg_with_store(temp_dir.path(), id).await;
+        epg.prepare_schedule(id, Jst::today());
+        epg.update_schedule(create_eit_section(id, 1));
+        assert_eq!(epg.unsaved.segments.len(), 1);
+        epg.save_schedules().await;
+        assert!(epg.unsaved.segments.is_empty());
+
+        // The same section as the saved one.
+        epg.update_schedule(create_eit_section(id, 1));
+        assert!(epg.unsaved.segments.is_empty());
+
+        // Another section in the same segment.
+        let mut section = create_eit_section(id, 1);
+        section.section_number = 1;
+        section.segment_last_section_number = 1;
+        epg.update_schedule(section);
+        assert_eq!(epg.unsaved.segments.len(), 1);
+        epg.unsaved.segments.clear();
+
+        // It's removed by a section which says that the segment has only one section.
+        epg.update_schedule(create_eit_section(id, 1));
+        assert_eq!(epg.unsaved.segments.len(), 1);
     }
 
     #[test(tokio::test)]
     async fn test_save_schedules_fails() {
         let temp_dir = tempfile::TempDir::new().unwrap();
-        let cache_dir = temp_dir.path().join("cache");
-        let mut epg = create_epg_with_cache_dir(&cache_dir);
         let id = ServiceId::from((1, 2));
+        let mut epg = create_epg_with_store(temp_dir.path(), id).await;
         epg.prepare_schedule(id, Jst::today());
         epg.update_schedule(create_eit_section(id, 1));
 
-        // The directory doesn't exist.
+        let conn = rusqlite::Connection::open(temp_dir.path().join("epg.sqlite3")).unwrap();
+        conn.execute_batch("ALTER TABLE segments RENAME TO renamed")
+            .unwrap();
         epg.save_schedules().await;
         epg.wait_for_saving().await;
-        assert!(!cache_dir.exists());
+        assert_eq!(epg.unsaved.segments.len(), 1);
 
-        std::fs::create_dir(&cache_dir).unwrap();
+        // Saved next time.
+        conn.execute_batch("ALTER TABLE renamed RENAME TO segments")
+            .unwrap();
         epg.save_schedules().await;
         epg.wait_for_saving().await;
-        assert_eq!(saved_version(&cache_dir), 1);
+        assert!(epg.unsaved.segments.is_empty());
+        assert_eq!(saved_version(temp_dir.path(), id).await, Some(1));
+    }
+
+    #[test(tokio::test)]
+    async fn test_remove_schedules_of_removed_service() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let id = ServiceId::from((1, 2));
+        let mut epg = create_epg_with_store(temp_dir.path(), id).await;
+        epg.prepare_schedule(id, Jst::today());
+        epg.update_schedule(create_eit_section(id, 1));
+        epg.save_schedules().await;
+
+        epg.update_services(Vec::new()).await;
+        epg.save_schedules().await;
+        epg.wait_for_saving().await;
+        assert_eq!(saved_version(temp_dir.path(), id).await, None);
+    }
+
+    #[test(tokio::test)]
+    async fn test_import_schedules() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let id = ServiceId::from((1, 2));
+        let mut schedule = EpgSchedule::new(id);
+        schedule.update(create_eit_section(id, 1));
+        let json_path = temp_dir.path().join("schedules.json");
+        assert!(file_util::save_json(vec![(id, &schedule)], &json_path));
+
+        let mut epg = create_epg_with_store(temp_dir.path(), id).await;
+        assert_eq!(memory_version(&epg, id), 1);
+        epg.wait_for_saving().await;
+        assert_eq!(saved_version(temp_dir.path(), id).await, Some(1));
+
+        // Imported only once.
+        schedule.update(create_eit_section(id, 2));
+        assert!(file_util::save_json(vec![(id, &schedule)], &json_path));
+        let epg = create_epg_with_store(temp_dir.path(), id).await;
+        assert_eq!(memory_version(&epg, id), 1);
+    }
+
+    #[test(tokio::test)]
+    async fn test_broken_database_is_removed() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let id = ServiceId::from((1, 2));
+        std::fs::write(temp_dir.path().join("epg.sqlite3"), [0xFF; 4096]).unwrap();
+
+        let mut epg = create_epg_with_store(temp_dir.path(), id).await;
+        epg.prepare_schedule(id, Jst::today());
+        epg.update_schedule(create_eit_section(id, 1));
+        epg.save_schedules().await;
+        epg.wait_for_saving().await;
+        assert_eq!(saved_version(temp_dir.path(), id).await, Some(1));
     }
 
     #[test]
@@ -1534,7 +1774,7 @@ mod tests {
         }
     }
 
-    fn create_epg_with_cache_dir(cache_dir: &std::path::Path) -> Epg<TunerManagerStub> {
+    fn create_epg_with_cache_dir(cache_dir: &Path) -> Epg<TunerManagerStub> {
         let mut config = Config::default();
         config.epg.cache_dir = Some(cache_dir.to_owned());
         Epg::new(Arc::new(config), TunerManagerStub)
@@ -1554,14 +1794,25 @@ mod tests {
         }
     }
 
-    fn saved_version(cache_dir: &std::path::Path) -> u8 {
-        let reader = BufReader::new(File::open(cache_dir.join("schedules.json")).unwrap());
-        let schedules: Vec<(ServiceId, Box<EpgSchedule>)> =
-            serde_json::from_reader(reader).unwrap();
-        schedules[0].1.units[0].segments[0].basic_sections[0]
+    // An EPG which has the service and has loaded the schedules in `cache_dir`.
+    async fn create_epg_with_store(cache_dir: &Path, id: ServiceId) -> Epg<TunerManagerStub> {
+        let mut epg = create_epg_with_cache_dir(cache_dir);
+        epg.services = Arc::new(indexmap::indexmap! {
+            id => create_epg_service(id, ChannelType::GR),
+        });
+        epg.load_schedules().await.unwrap();
+        epg
+    }
+
+    // The version of the section in the database, read as at a restart.
+    async fn saved_version(cache_dir: &Path, id: ServiceId) -> Option<u8> {
+        let path = cache_dir.join("epg.sqlite3");
+        let store = Store::open(&path, &Config::default().epg.sqlite).unwrap();
+        let schedules = store.load().await.unwrap();
+        let schedule = schedules.get(&id)?;
+        schedule.units[0].segments[0].basic_sections[0]
             .as_ref()
-            .unwrap()
-            .version
+            .map(|section| section.version)
     }
 
     fn memory_version(epg: &Epg<TunerManagerStub>, id: ServiceId) -> u8 {

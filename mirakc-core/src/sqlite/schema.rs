@@ -5,7 +5,7 @@ use super::Error;
 use super::Result;
 
 /// Stored in `PRAGMA user_version`.  0 means a new database.
-pub(super) const VERSION: i64 = 2;
+const VERSION: i64 = 2;
 
 // Columns other than `data` exist for searches.  `data` holds the whole object as JSON.
 const SCHEMA: &str = "
