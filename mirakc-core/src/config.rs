@@ -296,15 +296,36 @@ impl Config {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 #[serde(deny_unknown_fields)]
 pub struct EpgConfig {
     #[serde(default)]
     pub cache_dir: Option<PathBuf>,
+    /// Settings of the database of the schedules in `cache_dir`.  The default of `synchronous` is
+    /// `normal` only if this is not specified, because the schedules can be collected again.
+    #[serde(default = "EpgConfig::default_sqlite")]
+    pub sqlite: SqliteConfig,
+}
+
+impl Default for EpgConfig {
+    fn default() -> Self {
+        EpgConfig {
+            cache_dir: None,
+            sqlite: Self::default_sqlite(),
+        }
+    }
 }
 
 impl EpgConfig {
+    fn default_sqlite() -> SqliteConfig {
+        SqliteConfig {
+            synchronous: SqliteSynchronous::Normal,
+            cache_size: 2 * 1024 * 1024,
+            ..Default::default()
+        }
+    }
+
     fn validate(&self) {
         if let Some(cache_dir) = self.cache_dir.as_ref() {
             validate!(
@@ -1875,7 +1896,12 @@ mod tests {
             .unwrap(),
             EpgConfig {
                 cache_dir: Some("/path/to/epg".into()),
+                ..Default::default()
             }
+        );
+        assert_eq!(
+            EpgConfig::default().sqlite.synchronous,
+            SqliteSynchronous::Normal
         );
 
         let result = serde_norway::from_str::<EpgConfig>(

@@ -269,6 +269,8 @@ A' も最後まで終わらない回があり、B を A' と比べられなか�
 [#75](https://github.com/fetburner/mirakc/issues/75)（D）を起票した。根拠は
 [SQLite の採否と採用範囲](sqlite-decision.md#epg構成-c--d) にある。
 
+構成 C の保存の形式と結果は [`bench/results/74/`](../bench/results/74/README.md) にある。
+
 ## 途中で打ち切る条件
 
 次のどれかに当たった時点で、残りの作業を止めて理由を #18 に書く。

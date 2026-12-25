@@ -82,6 +82,16 @@ impl Database {
     ///
     /// The file must be on a local filesystem.
     pub fn open(path: &Path, config: &SqliteConfig) -> Result<Self> {
+        Self::open_with(path, config, schema::migrate)
+    }
+
+    /// Like [`Database::open`], but `migrate` prepares the tables.  It has to store the version
+    /// of them in `PRAGMA user_version`.
+    pub(crate) fn open_with(
+        path: &Path,
+        config: &SqliteConfig,
+        migrate: fn(&mut Connection) -> Result<()>,
+    ) -> Result<Self> {
         // The page cache is shared out between the writer and the reader.
         let cache_kib = (config.cache_size / 2 / 1024).max(1) as i64;
 
@@ -89,7 +99,7 @@ impl Database {
         writer.busy_timeout(BUSY_TIMEOUT)?;
         set_journal_mode(&writer, config.journal_mode)?;
         set_connection_pragmas(&writer, config.synchronous, cache_kib)?;
-        schema::migrate(&mut writer)?;
+        migrate(&mut writer)?;
 
         let reader = Connection::open(path)?;
         reader.busy_timeout(BUSY_TIMEOUT)?;
@@ -180,7 +190,8 @@ impl Database {
 /// before this still brings the failed commit back.
 fn overwrite_failed_commit(conn: &Connection) -> rusqlite::Result<()> {
     // Writes the first page, without changing anything.
-    conn.pragma_update(None, "user_version", schema::VERSION)
+    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    conn.pragma_update(None, "user_version", version)
 }
 
 fn set_journal_mode(conn: &Connection, mode: SqliteJournalMode) -> Result<()> {
