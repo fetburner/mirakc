@@ -29,7 +29,7 @@ COMMITS = {
     "A": baseline.A_COMMIT,
     # main with the countermeasures of #13, #14, #15 and #17
     "A-prime": "927c299243cb2f53c68c4d4fd73202b29775b42a",
-    "B": "2a896fe0b0f890145b72a401a681991a78a2334d",
+    "B": "5c34a79ca3655d28632b1f85533c11564c49e3c3",
 }
 
 
