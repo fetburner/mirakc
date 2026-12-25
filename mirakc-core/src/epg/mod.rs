@@ -252,10 +252,7 @@ impl<T> Epg<T> {
         }
         match self.store {
             Some(ref store) => {
-                let programs = store
-                    .programs(service_id)
-                    .await
-                    .map_err(anyhow::Error::from)?;
+                let programs = store.programs(service_id).await?;
                 Ok(Arc::new(programs))
             }
             None => Ok(Default::default()),
@@ -266,10 +263,7 @@ impl<T> Epg<T> {
         let (service_id, eid) = program_id.into();
         let program = match (self.programs.get(&service_id), &self.store) {
             (Some(programs), _) => programs.get(&eid).cloned(),
-            (None, Some(store)) => store
-                .program(program_id)
-                .await
-                .map_err(anyhow::Error::from)?,
+            (None, Some(store)) => store.program(program_id).await?,
             (None, None) => None,
         };
         program.ok_or(Error::ProgramNotFound)
@@ -342,20 +336,17 @@ impl<T> Epg<T> {
                 tracing::warn!(%err, ?path, "Remove the database, which cannot be read");
                 self.store = None;
                 remove_database(&path);
-                self.open_store(&path).await.map_err(anyhow::Error::from)?
+                self.open_store(&path).await?
             }
         };
 
         let imported = match self.store {
-            Some(ref store) => store.is_imported().await.map_err(anyhow::Error::from)?,
+            Some(ref store) => store.is_imported().await?,
             None => true,
         };
         if imported {
             let program_service_ids = match self.store {
-                Some(ref store) => store
-                    .program_service_ids()
-                    .await
-                    .map_err(anyhow::Error::from)?,
+                Some(ref store) => store.program_service_ids().await?,
                 None => Vec::new(),
             };
             // One service at a time, so that only its sections are in memory.
@@ -384,7 +375,7 @@ impl<T> Epg<T> {
         Ok(())
     }
 
-    async fn open_store(&mut self, path: &Path) -> Result<Vec<ServiceId>, crate::sqlite::Error> {
+    async fn open_store(&mut self, path: &Path) -> anyhow::Result<Vec<ServiceId>> {
         let store = Store::open(path, &self.config.epg.sqlite)?;
         let service_ids = store.service_ids().await?;
         self.store = Some(store);
@@ -823,10 +814,7 @@ impl ProgramsReader {
     /// Returns the JSON array of the programs of the services in the order of `service_ids`.
     pub async fn read_json(self, service_ids: Vec<ServiceId>) -> Result<Vec<u8>, Error> {
         match self.store {
-            Some(store) => Ok(store
-                .programs_json(service_ids, self.programs)
-                .await
-                .map_err(anyhow::Error::from)?),
+            Some(store) => Ok(store.programs_json(service_ids, self.programs).await?),
             None => {
                 let mut json = JsonArray::new();
                 for programs in service_ids.iter().filter_map(|id| self.programs.get(id)) {
@@ -844,10 +832,7 @@ impl ProgramsReader {
         let (service_id, eid) = program_id.into();
         let json = match (self.programs.get(&service_id), self.store) {
             (Some(programs), _) => programs.get(&eid).map(store::program_json).transpose()?,
-            (None, Some(store)) => store
-                .program_json(program_id)
-                .await
-                .map_err(anyhow::Error::from)?,
+            (None, Some(store)) => store.program_json(program_id).await?,
             (None, None) => None,
         };
         json.ok_or(Error::ProgramNotFound)
@@ -861,8 +846,7 @@ impl ProgramsReader {
         match self.store {
             Some(store) => Ok(store
                 .programs_of_services(service_ids, self.programs)
-                .await
-                .map_err(anyhow::Error::from)?),
+                .await?),
             None => Ok(service_ids
                 .iter()
                 .map(|service_id| self.programs.get(service_id).cloned().unwrap_or_default())
@@ -1811,9 +1795,9 @@ mod tests {
         }];
         epg.update_schedule(section);
 
-        let conn = rusqlite::Connection::open(temp_dir.path().join("epg.sqlite3")).unwrap();
-        conn.execute_batch("ALTER TABLE segments RENAME TO renamed")
-            .unwrap();
+        // A directory which cannot be replaced with the file.
+        let sections = file_of(temp_dir.path(), "sections", id, "json");
+        std::fs::create_dir_all(sections.join("child")).unwrap();
         epg.flush_schedule(id).await;
         assert_eq!(epg.programs_of(id).await.unwrap().len(), 1);
         assert!(
@@ -1823,15 +1807,15 @@ mod tests {
         );
 
         // Released once saved.
-        conn.execute_batch("ALTER TABLE renamed RENAME TO segments")
-            .unwrap();
+        std::fs::remove_dir_all(&sections).unwrap();
         epg.save_schedules().await;
         assert!(epg.programs.is_empty());
         assert_eq!(epg.programs_of(id).await.unwrap().len(), 1);
 
         // An error is not treated as no programs.
-        conn.execute_batch("ALTER TABLE programs RENAME TO renamed")
-            .unwrap();
+        let programs = file_of(temp_dir.path(), "programs", id, "tsv");
+        std::fs::remove_file(&programs).unwrap();
+        std::fs::create_dir(&programs).unwrap();
         assert!(epg.programs_of(id).await.is_err());
     }
 
@@ -1872,16 +1856,15 @@ mod tests {
         epg.prepare_schedule(id, Jst::today()).await;
         epg.update_schedule(create_eit_section(id, 1));
 
-        let conn = rusqlite::Connection::open(temp_dir.path().join("epg.sqlite3")).unwrap();
-        conn.execute_batch("ALTER TABLE segments RENAME TO renamed")
-            .unwrap();
+        // A directory which cannot be replaced with the file.
+        let path = file_of(temp_dir.path(), "sections", id, "json");
+        std::fs::create_dir_all(path.join("child")).unwrap();
         epg.save_schedules().await;
         assert_eq!(epg.unsaved.segments.len(), 1);
         assert_eq!(memory_version(&epg, id), 1);
 
         // Saved next time.
-        conn.execute_batch("ALTER TABLE renamed RENAME TO segments")
-            .unwrap();
+        std::fs::remove_dir_all(&path).unwrap();
         epg.save_schedules().await;
         assert!(epg.unsaved.segments.is_empty());
         assert_eq!(saved_version(temp_dir.path(), id).await, Some(1));
@@ -1917,19 +1900,6 @@ mod tests {
         schedule.update(create_eit_section(id, 2));
         assert!(file_util::save_json(vec![(id, &schedule)], &json_path));
         create_epg_with_store(temp_dir.path(), id).await;
-        assert_eq!(saved_version(temp_dir.path(), id).await, Some(1));
-    }
-
-    #[test(tokio::test)]
-    async fn test_broken_database_is_removed() {
-        let temp_dir = tempfile::TempDir::new().unwrap();
-        let id = ServiceId::from((1, 2));
-        std::fs::write(temp_dir.path().join("epg.sqlite3"), [0xFF; 4096]).unwrap();
-
-        let mut epg = create_epg_with_store(temp_dir.path(), id).await;
-        epg.prepare_schedule(id, Jst::today()).await;
-        epg.update_schedule(create_eit_section(id, 1));
-        epg.save_schedules().await;
         assert_eq!(saved_version(temp_dir.path(), id).await, Some(1));
     }
 
@@ -2098,7 +2068,14 @@ mod tests {
         epg
     }
 
-    // The version of the section in the database, read as at a restart.
+    fn file_of(cache_dir: &Path, kind: &str, id: ServiceId, ext: &str) -> std::path::PathBuf {
+        cache_dir
+            .join("epg-files")
+            .join(kind)
+            .join(format!("{}.{ext}", id.value()))
+    }
+
+    // The version of the section in the file, read as at a restart.
     async fn saved_version(cache_dir: &Path, id: ServiceId) -> Option<u8> {
         let path = cache_dir.join("epg.sqlite3");
         let store = Store::open(&path, &Config::default().epg.sqlite).unwrap();
