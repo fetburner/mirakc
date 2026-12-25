@@ -127,18 +127,13 @@ where
 pub(super) async fn programs<E>(
     State(EpgExtractor(epg)): State<EpgExtractor<E>>,
     Path(service_id): Path<ServiceId>,
-) -> Result<Json<Vec<MirakurunProgram>>, Error>
+) -> Result<Response, Error>
 where
-    E: Call<epg::QueryPrograms>,
+    E: Call<epg::QueryProgramsReader>,
     E: Call<epg::QueryService>,
 {
     let _service = epg.call(epg::QueryService { service_id }).await??;
-    let programs = epg
-        .call(epg::QueryPrograms { service_id })
-        .await?
-        .values()
-        .cloned()
-        .map(MirakurunProgram::from)
-        .collect_vec();
-    Ok(programs.into())
+    let reader = epg.call(epg::QueryProgramsReader).await?;
+    let json = reader.read_json(vec![service_id]).await?;
+    Ok(json_response(json))
 }

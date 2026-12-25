@@ -102,11 +102,40 @@ impl Call<QueryPrograms> for EpgStub {
     async fn call(&self, msg: QueryPrograms) -> actlet::Result<<QueryPrograms as Message>::Reply> {
         let now = Jst::now();
         match msg.service_id.sid().value() {
-            0 => Ok(Default::default()),
-            _ => Ok(Arc::new(indexmap! {
+            0 => Ok(Ok(Default::default())),
+            _ => Ok(Ok(Arc::new(indexmap! {
                 1.into() => program!((msg.service_id, 1.into()), now, "1h"),
-            })),
+            }))),
         }
+    }
+}
+
+#[async_trait]
+impl Call<QueryProgramsReader> for EpgStub {
+    async fn call(
+        &self,
+        _msg: QueryProgramsReader,
+    ) -> actlet::Result<<QueryProgramsReader as Message>::Reply> {
+        // The same programs as `QueryPrograms` returns.
+        let mut programs = std::collections::HashMap::new();
+        for service_id in self.call(QueryServices).await?.keys() {
+            if let Ok(service_programs) = self
+                .call(QueryPrograms {
+                    service_id: *service_id,
+                })
+                .await?
+            {
+                programs.insert(*service_id, service_programs);
+            }
+        }
+        // The same program as `QueryProgram` returns for `/programs/1`.
+        let program_id = ProgramId::from(1u64);
+        let (service_id, eid) = program_id.into();
+        programs.insert(
+            service_id,
+            Arc::new(indexmap! { eid => EpgProgram::new(program_id) }),
+        );
+        Ok(ProgramsReader::in_memory(programs))
     }
 }
 

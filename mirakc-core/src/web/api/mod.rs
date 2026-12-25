@@ -42,6 +42,11 @@ mod version;
 pub(crate) mod models;
 use models::*;
 
+// For a body which has already been serialized.
+fn json_response(body: Vec<u8>) -> Response {
+    ([(CONTENT_TYPE, "application/json")], body).into_response()
+}
+
 #[allow(clippy::type_complexity)]
 pub(super) fn build_api<T, E, R, S, O, W>(
     config: &Config,
@@ -58,6 +63,7 @@ where
     E: Call<crate::epg::QueryClock>,
     E: Call<crate::epg::QueryProgram>,
     E: Call<crate::epg::QueryPrograms>,
+    E: Call<crate::epg::QueryProgramsReader>,
     E: Call<crate::epg::QueryService>,
     E: Call<crate::epg::QueryServices>,
     R: Clone + Send + Sync + 'static,

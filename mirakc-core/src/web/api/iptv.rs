@@ -208,7 +208,7 @@ where
         write!(buf, r#"</channel>"#)?;
     }
     for &service_id in services.keys() {
-        let programs = epg.call(epg::QueryPrograms { service_id }).await?;
+        let programs = epg.call(epg::QueryPrograms { service_id }).await??;
         for pg in programs
             .values()
             .filter(|pg| pg.name.is_some())
