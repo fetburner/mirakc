@@ -9,6 +9,7 @@ mod store;
 pub(crate) mod stub;
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fmt;
 use std::fs::File;
 use std::io::BufReader;
@@ -68,6 +69,9 @@ pub struct Epg<T> {
     // `None` if `cache_dir` is not specified or the database cannot be used.
     store: Option<Store>,
     unsaved: Changes,
+    // The day when the programs of a service have last been compared with the database and
+    // written.  Unless a section is changed or the day changes, they are the same.
+    programs_written: HashMap<ServiceId, NaiveDate>,
 
     service_updated: EmitterRegistry<ServicesUpdated>,
     clocks_updated: EmitterRegistry<ClocksUpdated>,
@@ -84,6 +88,7 @@ impl<T> Epg<T> {
             schedules: Default::default(),
             store: None,
             unsaved: Default::default(),
+            programs_written: Default::default(),
             programs: Default::default(),
             service_updated: Default::default(),
             clocks_updated: Default::default(),
@@ -495,12 +500,36 @@ impl<T> Epg<T> {
             })
             .collect();
         let num_segments = segments.len();
-        match store.save(schedules, segments.clone(), removed).await {
+        let today = Jst::today();
+        let write_programs_of: HashSet<ServiceId> = schedules
+            .iter()
+            .filter(|&(service_id, schedule)| {
+                schedule.collected
+                    && (self.programs_written.get(service_id) != Some(&today)
+                        || segments.iter().any(|key| key.service_id == *service_id))
+            })
+            .map(|(&service_id, _)| service_id)
+            .collect();
+        let result = store
+            .save(
+                schedules,
+                segments.clone(),
+                removed.clone(),
+                write_programs_of.clone(),
+            )
+            .await;
+        match result {
             Ok(()) => {
                 for key in segments.iter() {
                     self.unsaved.segments.remove(key);
                 }
                 self.unsaved.removed.clear();
+                for service_id in removed {
+                    self.programs_written.remove(&service_id);
+                }
+                for service_id in write_programs_of {
+                    self.programs_written.insert(service_id, today);
+                }
                 for service_id in service_ids {
                     let schedule = self.schedules.remove(&service_id);
                     // The programs have been written only if they are of the saved sections.

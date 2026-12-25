@@ -2939,6 +2939,14 @@ where
         now: DateTime<Jst>,
         service_id: ServiceId,
     ) -> bool {
+        // Reading the programs of a service may be costly.
+        let has_schedules = self.schedules.iter().any(|(&program_id, schedule)| {
+            ServiceId::from(program_id) == service_id && !schedule.is_recording()
+        });
+        if !has_schedules {
+            return false;
+        }
+
         let programs = match self
             .epg
             .call(QueryPrograms { service_id })

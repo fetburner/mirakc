@@ -242,14 +242,15 @@ impl Store {
             .await
     }
 
-    /// Writes the changed segments of `schedules` and the programs of the collected ones in one
-    /// transaction, and marks the database as imported.  Segments of the services which are not
-    /// in `schedules` are ignored.
+    /// Writes the changed segments of `schedules` and the programs of the services in
+    /// `write_programs_of` in one transaction, and marks the database as imported.  Segments of
+    /// the services which are not in `schedules` are ignored.
     pub async fn save(
         &self,
         schedules: HashMap<ServiceId, Arc<EpgSchedule>>,
         segments: Vec<SegmentKey>,
         removed: Vec<ServiceId>,
+        write_programs_of: HashSet<ServiceId>,
     ) -> Result<()> {
         self.db
             .write(move |tx| {
@@ -260,7 +261,10 @@ impl Store {
                     delete.execute([service_id.value() as i64])?;
                     delete_programs.execute([service_id.value() as i64])?;
                 }
-                for schedule in schedules.values().filter(|schedule| schedule.collected) {
+                for schedule in schedules
+                    .values()
+                    .filter(|schedule| write_programs_of.contains(&schedule.service_id))
+                {
                     write_programs(tx, schedule)?;
                 }
                 let mut upsert = tx.prepare(
