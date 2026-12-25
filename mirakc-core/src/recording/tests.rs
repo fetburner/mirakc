@@ -1324,6 +1324,11 @@ async fn test_start_recording() {
             id: Default::default(),
         });
 
+        // End the stream.
+        tuner.fire(StopStreaming {
+            id: Default::default(),
+        });
+
         // Waiting for the last RecordSaved.
         notify.notified().await;
     }
@@ -1449,6 +1454,11 @@ async fn test_start_recording_without_content_path() {
         assert_matches!(record.recording_status, RecordingStatus::Recording);
         assert!(record.content_path.to_str().unwrap().ends_with(".content"));
         assert!(record.content_sha256.is_none());
+
+        // End the stream.
+        tuner.fire(StopStreaming {
+            id: Default::default(),
+        });
 
         // End the stream.
         tuner.fire(StopStreaming {

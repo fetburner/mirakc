@@ -24,6 +24,7 @@ use indexmap::IndexMap;
 use itertools::Itertools;
 use serde::Deserialize;
 use serde::Serialize;
+use tokio::task::JoinHandle;
 
 use crate::config::ChannelConfig;
 use crate::config::Config;
@@ -51,8 +52,10 @@ pub struct Epg<T> {
     services: Arc<IndexMap<ServiceId, EpgService>>, // keeps insertion order
     clocks: Arc<HashMap<ServiceId, Clock>>,
     // Allocate EpgSchedule in the heap in order to avoid stack overflow in
-    // serialization using serde_json.
-    schedules: HashMap<ServiceId, Box<EpgSchedule>>,
+    // serialization using serde_json.  It's shared with the task which saves the schedules, and
+    // is cloned only when it's changed while being saved.
+    schedules: HashMap<ServiceId, Arc<EpgSchedule>>,
+    saving: Option<JoinHandle<()>>,
 
     service_updated: EmitterRegistry<ServicesUpdated>,
     clocks_updated: EmitterRegistry<ClocksUpdated>,
@@ -67,6 +70,7 @@ impl<T> Epg<T> {
             services: Default::default(),
             clocks: Default::default(),
             schedules: Default::default(),
+            saving: None,
             service_updated: Default::default(),
             clocks_updated: Default::default(),
             programs_updated: Default::default(),
@@ -155,20 +159,21 @@ impl<T> Epg<T> {
     fn prepare_schedule(&mut self, service_id: ServiceId, today: NaiveDate) {
         self.schedules
             .entry(service_id)
-            .and_modify(|sched| sched.update_start_index(today))
-            .or_insert(Box::new(EpgSchedule::new(service_id)));
+            .and_modify(|sched| Arc::make_mut(sched).update_start_index(today))
+            .or_insert_with(|| Arc::new(EpgSchedule::new(service_id)));
     }
 
     fn update_schedule(&mut self, section: EitSection) {
         let service_id = section.service_id();
         self.schedules.entry(service_id).and_modify(move |sched| {
-            sched.update(section);
+            Arc::make_mut(sched).update(section);
         });
     }
 
     async fn flush_schedule(&mut self, service_id: ServiceId) {
         let num_programs = match self.schedules.get_mut(&service_id) {
             Some(schedule) => {
+                let schedule = Arc::make_mut(schedule);
                 schedule.collect_programs();
                 schedule.programs.len()
             }
@@ -247,7 +252,7 @@ impl<T> Epg<T> {
             let json_path = cache_dir.join("schedules.json");
             tracing::debug!(path = %json_path.display(), "Loading schedules...");
             let reader = BufReader::new(File::open(&json_path)?);
-            let schedules: Vec<(ServiceId, Box<EpgSchedule>)> = serde_json::from_reader(reader)?;
+            let schedules: Vec<(ServiceId, Arc<EpgSchedule>)> = serde_json::from_reader(reader)?;
             // Drop a clock if the service ID of the clock is not contained in `self::services`.
             let iter = schedules
                 .into_iter()
@@ -262,7 +267,7 @@ impl<T> Epg<T> {
                     contained
                 })
                 .map(|(service_id, mut sched)| {
-                    sched.update_start_index(today);
+                    Arc::make_mut(&mut sched).update_start_index(today);
                     (service_id, sched)
                 });
             self.schedules = HashMap::from_iter(iter);
@@ -301,24 +306,41 @@ impl<T> Epg<T> {
         }
     }
 
-    fn save_schedules(&self) {
+    // Serializing and syncing the schedules take a long time, so they are done on a blocking
+    // thread in order not to delay other messages.
+    async fn save_schedules(&mut self) {
+        // `<path>.new` must not be written by two savings at the same time.
+        self.wait_for_saving().await;
+
         if let Some(ref cache_dir) = self.config.epg.cache_dir {
-            // Serialize as a list of tuples in order to avoid failures in serialization to JSON.
-            //
-            // We can implement `Serialize` for `Wrapper(Iterator<Item = (&K, &V)>)`,
-            // but we simply create `Vec<(&K, &V)>` in order to reduce maintenance cost.
-            let schedules = self.schedules.iter().collect_vec();
-            if file_util::save_json(schedules, cache_dir.join("schedules.json")) {
-                tracing::info!(schedules.len = self.schedules.len(), "Saved schedules");
-            } else {
-                tracing::error!("Failed to save schedules");
+            let json_path = cache_dir.join("schedules.json");
+            let schedules = self
+                .schedules
+                .iter()
+                .map(|(service_id, sched)| (*service_id, sched.clone()))
+                .collect_vec();
+            self.saving = Some(tokio::task::spawn_blocking(move || {
+                // Serialize as a list of tuples.  See `save_services()`.
+                if file_util::save_json_streamed(&schedules, json_path) {
+                    tracing::info!(schedules.len = schedules.len(), "Saved schedules");
+                } else {
+                    tracing::error!("Failed to save schedules");
+                }
+            }));
+        }
+    }
+
+    async fn wait_for_saving(&mut self) {
+        if let Some(saving) = self.saving.take() {
+            if let Err(err) = saving.await {
+                tracing::error!(%err, "Failed to save schedules");
             }
         }
     }
 
     fn collect_programs(&mut self) {
         for schedule in self.schedules.values_mut() {
-            schedule.collect_programs();
+            Arc::make_mut(schedule).collect_programs();
         }
     }
 }
@@ -367,6 +389,8 @@ where
     }
 
     async fn stopped(&mut self, _ctx: &mut Context<Self>) {
+        // Messages are processed after `stopping()`, so wait for the saving here.
+        self.wait_for_saving().await;
         tracing::debug!("Stopped");
     }
 }
@@ -711,7 +735,7 @@ where
 {
     async fn handle(&mut self, _msg: SaveSchedules, _ctx: &mut Context<Self>) {
         tracing::debug!(msg.name = "SaveSchedules");
-        self.save_schedules();
+        self.save_schedules().await;
     }
 }
 
@@ -833,7 +857,7 @@ pub struct ProgramsUpdated {
 
 // EpgSchedule holds sections of H-EIT[schedule basic] and H-EIT[schedule extended]
 // for a particular service.  See ARIB TR-B14 for details.
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct EpgSchedule {
     service_id: ServiceId,
@@ -908,7 +932,7 @@ impl EpgSchedule {
 }
 
 // This type holds TV program information for 1 day.
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 struct EpgScheduleUnit {
     // Segments are stored in chronological order starting from the midnight.
     segments: [EpgSegment; Self::NUM_SEGMENTS],
@@ -1309,7 +1333,7 @@ mod tests {
     async fn test_update_services_purge_garbage_schedules() {
         let mut epg = Epg::new(Arc::new(Default::default()), TunerManagerStub);
         let id = ServiceId::from((1, 2));
-        epg.schedules.insert(id, Box::new(EpgSchedule::new(id)));
+        epg.schedules.insert(id, Arc::new(EpgSchedule::new(id)));
         assert!(!epg.schedules.is_empty());
         let id = ServiceId::from((1, 1));
         let sv = create_epg_service(id, ChannelType::GR);
@@ -1322,6 +1346,57 @@ mod tests {
         )])
         .await;
         assert!(epg.schedules.is_empty());
+    }
+
+    #[test(tokio::test)]
+    async fn test_save_schedules_while_being_updated() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let mut epg = create_epg_with_cache_dir(temp_dir.path());
+        let id = ServiceId::from((1, 2));
+        epg.prepare_schedule(id, Jst::today());
+        epg.update_schedule(create_eit_section(id, 1));
+
+        epg.save_schedules().await;
+        // Changes during the saving are kept in memory and saved next time.
+        epg.update_schedule(create_eit_section(id, 2));
+        epg.wait_for_saving().await;
+        assert_eq!(saved_version(temp_dir.path()), 1);
+        assert_eq!(memory_version(&epg, id), 2);
+
+        // A saving waits for the previous one.
+        epg.save_schedules().await;
+        epg.update_schedule(create_eit_section(id, 3));
+        epg.save_schedules().await;
+        epg.wait_for_saving().await;
+        assert_eq!(saved_version(temp_dir.path()), 3);
+
+        // The saved schedules are loaded after a restart.
+        let mut restarted = create_epg_with_cache_dir(temp_dir.path());
+        restarted.services = Arc::new(indexmap::indexmap! {
+            id => create_epg_service(id, ChannelType::GR),
+        });
+        assert_matches!(restarted.load_schedules(), Ok(()));
+        assert!(restarted.schedules.contains_key(&id));
+    }
+
+    #[test(tokio::test)]
+    async fn test_save_schedules_fails() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let cache_dir = temp_dir.path().join("cache");
+        let mut epg = create_epg_with_cache_dir(&cache_dir);
+        let id = ServiceId::from((1, 2));
+        epg.prepare_schedule(id, Jst::today());
+        epg.update_schedule(create_eit_section(id, 1));
+
+        // The directory doesn't exist.
+        epg.save_schedules().await;
+        epg.wait_for_saving().await;
+        assert!(!cache_dir.exists());
+
+        std::fs::create_dir(&cache_dir).unwrap();
+        epg.save_schedules().await;
+        epg.wait_for_saving().await;
+        assert_eq!(saved_version(&cache_dir), 1);
     }
 
     #[test]
@@ -1457,6 +1532,43 @@ mod tests {
                 descriptors: Vec::new(),
             }],
         }
+    }
+
+    fn create_epg_with_cache_dir(cache_dir: &std::path::Path) -> Epg<TunerManagerStub> {
+        let mut config = Config::default();
+        config.epg.cache_dir = Some(cache_dir.to_owned());
+        Epg::new(Arc::new(config), TunerManagerStub)
+    }
+
+    fn create_eit_section(id: ServiceId, version_number: u8) -> EitSection {
+        EitSection {
+            original_network_id: id.nid(),
+            transport_stream_id: 0.into(),
+            service_id: id.sid(),
+            table_id: 0x50,
+            section_number: 0x00,
+            last_section_number: 0xF8,
+            segment_last_section_number: 0x00,
+            version_number,
+            events: Vec::new(),
+        }
+    }
+
+    fn saved_version(cache_dir: &std::path::Path) -> u8 {
+        let reader = BufReader::new(File::open(cache_dir.join("schedules.json")).unwrap());
+        let schedules: Vec<(ServiceId, Box<EpgSchedule>)> =
+            serde_json::from_reader(reader).unwrap();
+        schedules[0].1.units[0].segments[0].basic_sections[0]
+            .as_ref()
+            .unwrap()
+            .version
+    }
+
+    fn memory_version(epg: &Epg<TunerManagerStub>, id: ServiceId) -> u8 {
+        epg.schedules[&id].units[0].segments[0].basic_sections[0]
+            .as_ref()
+            .unwrap()
+            .version
     }
 
     #[derive(Clone)]
