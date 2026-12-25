@@ -84,8 +84,13 @@ pub(super) struct Store {
 
 impl Store {
     pub fn open(path: &Path, config: &SqliteConfig) -> Result<Self> {
-        let db = Database::open_with(path, config, migrate)?;
-        let bulk = Database::open_with(path, config, migrate)?;
+        // `cache_size` is the total of all the connections of both.
+        let config = SqliteConfig {
+            cache_size: config.cache_size / 2,
+            ..config.clone()
+        };
+        let db = Database::open_with(path, &config, migrate)?;
+        let bulk = Database::open_with(path, &config, migrate)?;
         Ok(Store { db, bulk })
     }
 

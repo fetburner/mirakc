@@ -50,6 +50,7 @@ pub struct Pragmas {
     pub synchronous: i64,
     /// A negative value is the size in KiB.
     pub cache_size: i64,
+    pub mmap_size: i64,
 }
 
 impl Pragmas {
@@ -59,6 +60,7 @@ impl Pragmas {
             journal_mode: conn.pragma_query_value(None, "journal_mode", |row| row.get(0))?,
             synchronous: get("synchronous")?,
             cache_size: get("cache_size")?,
+            mmap_size: get("mmap_size")?,
         })
     }
 }
@@ -98,12 +100,12 @@ impl Database {
         let mut writer = Connection::open(path)?;
         writer.busy_timeout(BUSY_TIMEOUT)?;
         set_journal_mode(&writer, config.journal_mode)?;
-        set_connection_pragmas(&writer, config.synchronous, cache_kib)?;
+        set_connection_pragmas(&writer, config, cache_kib)?;
         migrate(&mut writer)?;
 
         let reader = Connection::open(path)?;
         reader.busy_timeout(BUSY_TIMEOUT)?;
-        set_connection_pragmas(&reader, config.synchronous, cache_kib)?;
+        set_connection_pragmas(&reader, config, cache_kib)?;
         reader.pragma_update(None, "query_only", true)?;
 
         let writer_pragmas = Pragmas::query(&writer)?;
@@ -210,16 +212,22 @@ fn set_journal_mode(conn: &Connection, mode: SqliteJournalMode) -> Result<()> {
 
 fn set_connection_pragmas(
     conn: &Connection,
-    synchronous: SqliteSynchronous,
+    config: &SqliteConfig,
     cache_kib: i64,
 ) -> rusqlite::Result<()> {
-    let synchronous = match synchronous {
+    let synchronous = match config.synchronous {
         SqliteSynchronous::Normal => "NORMAL",
         SqliteSynchronous::Full => "FULL",
         SqliteSynchronous::Extra => "EXTRA",
     };
     conn.pragma_update(None, "synchronous", synchronous)?;
-    conn.pragma_update(None, "cache_size", -cache_kib)
+    conn.pragma_update(None, "cache_size", -cache_kib)?;
+    if config.mmap_size > 0 {
+        // It returns the value which is actually used.
+        let mmap_size = i64::try_from(config.mmap_size).unwrap_or(i64::MAX);
+        conn.pragma_update_and_check(None, "mmap_size", mmap_size, |_| Ok(()))?;
+    }
+    Ok(())
 }
 
 /// Whether a committed transaction survives a power failure.
@@ -418,6 +426,7 @@ mod tests {
                 journal_mode,
                 synchronous,
                 cache_size: 8 * 1024 * 1024,
+                mmap_size: 64 * 1024 * 1024,
             };
             // The same file, so that the journal mode of an existing database is changed.
             let db = Database::open(&temp_dir.path().join("test.db"), &config).unwrap();
@@ -425,6 +434,7 @@ mod tests {
                 journal_mode: expected.0.to_string(),
                 synchronous: expected.1,
                 cache_size: -4096,
+                mmap_size: 64 * 1024 * 1024,
             };
             assert_eq!(db.writer_pragmas(), &expected);
             assert_eq!(db.reader_pragmas(), &expected);

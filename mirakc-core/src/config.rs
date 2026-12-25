@@ -1060,6 +1060,9 @@ pub struct SqliteConfig {
     pub synchronous: SqliteSynchronous,
     /// The total size of the page caches of all the connections in bytes.
     pub cache_size: u64,
+    /// The maximum number of bytes of the database which each connection maps into memory.  0
+    /// disables memory-mapped I/O.  An I/O error on a mapped page stops the process.
+    pub mmap_size: u64,
 }
 
 impl Default for SqliteConfig {
@@ -1068,6 +1071,7 @@ impl Default for SqliteConfig {
             journal_mode: SqliteJournalMode::Wal,
             synchronous: SqliteSynchronous::Full,
             cache_size: 4 * 1024 * 1024,
+            mmap_size: 0,
         }
     }
 }
@@ -3224,6 +3228,7 @@ mod tests {
                   journal-mode: delete
                   synchronous: extra
                   cache-size: 8388608
+                  mmap-size: 67108864
             "#
             )
             .unwrap()
@@ -3232,6 +3237,7 @@ mod tests {
                 journal_mode: SqliteJournalMode::Delete,
                 synchronous: SqliteSynchronous::Extra,
                 cache_size: 8 * 1024 * 1024,
+                mmap_size: 64 * 1024 * 1024,
             }
         );
 
