@@ -2,6 +2,8 @@ use super::content_source::ProgressWriter;
 use super::content_source::content_stream;
 use super::content_source::write_content;
 use super::*;
+use crate::epg::FoundProgram;
+use crate::epg::ProgramTime;
 use crate::epg::stub::EpgStub;
 use crate::onair::stub::OnairProgramManagerStub;
 use crate::tuner::stub::TunerManagerStub;
@@ -2684,11 +2686,8 @@ async fn test_update_schedules_by_epg_programs() {
     let config = config_for_test(temp_dir.path());
 
     let mut epg = MockEpg::new();
-    epg.expect_call().returning(move |_| {
-        Ok(Ok(by_id(vec![
-            program!((0, 1, 1), now, "1h"),
-        ])))
-    });
+    epg.expect_call()
+        .returning(move |_| Ok(Ok(by_id(vec![program!((0, 1, 1), now, "1h")]))));
 
     let mut manager = recording_manager!(
         config,
@@ -2751,11 +2750,8 @@ async fn test_update_schedules_by_epg_programs_rescheduled() {
     let config = config_for_test(temp_dir.path());
 
     let mut epg = MockEpg::new();
-    epg.expect_call().returning(move |_| {
-        Ok(Ok(by_id(vec![
-            program!((0, 1, 1), now, "1h"),
-        ])))
-    });
+    epg.expect_call()
+        .returning(move |_| Ok(Ok(by_id(vec![program!((0, 1, 1), now, "1h")]))));
 
     let mut manager = recording_manager!(
         config,
@@ -2892,6 +2888,50 @@ async fn test_rescheduling_schedule_is_recorded_when_on_air() {
         },
     )
     .await;
+}
+
+// The time is updated even when the program can't be read.
+#[test(tokio::test)]
+async fn test_update_schedules_by_program_time() {
+    let now = chrono::Timelike::with_nanosecond(&Jst::now(), 0).unwrap();
+    let start_at = now + Duration::try_hours(2).unwrap();
+
+    let temp_dir = TempDir::new().unwrap();
+    let config = config_for_test(temp_dir.path());
+
+    let mut epg = MockEpg::new();
+    epg.expect_call().returning(move |_| {
+        let time = ProgramTime {
+            start_at: Some(start_at),
+            duration: Duration::try_minutes(30),
+        };
+        Ok(Ok([((0, 1, 1).into(), FoundProgram::Time(time))].into()))
+    });
+
+    let mut manager = recording_manager!(
+        config,
+        TunerManagerStub::default(),
+        epg,
+        OnairProgramManagerStub
+    );
+    let mut program = program!((0, 1, 1), now + Duration::try_hours(1).unwrap(), "1h");
+    program.name = Some("name".to_string());
+    let schedule = recording_schedule!(
+        RecordingScheduleState::Scheduled,
+        program,
+        service!((0, 1), "sv", channel_gr!("ch", "ch")),
+        recording_options!("1.m2ts", 0)
+    );
+    manager.add_schedule(schedule).unwrap();
+
+    let changed = manager
+        .update_schedules_by_epg_programs(now, (0, 1).into())
+        .await;
+    assert!(changed);
+    let schedule = &manager.schedules[&ProgramId::from((0, 1, 1))];
+    assert_eq!(schedule.program.start_at, Some(start_at));
+    assert_eq!(schedule.program.duration, Duration::try_minutes(30));
+    assert_eq!(schedule.program.name.as_deref(), Some("name"));
 }
 
 // Only the start time of the current program changes.
@@ -3582,10 +3622,10 @@ async fn append(path: &Path, data: &[u8]) {
     file.flush().await.unwrap();
 }
 
-fn by_id(programs: Vec<EpgProgram>) -> std::collections::HashMap<ProgramId, EpgProgram> {
+fn by_id(programs: Vec<EpgProgram>) -> std::collections::HashMap<ProgramId, FoundProgram> {
     programs
         .into_iter()
-        .map(|program| (program.id, program))
+        .map(|program| (program.id, FoundProgram::Full(Box::new(program))))
         .collect()
 }
 

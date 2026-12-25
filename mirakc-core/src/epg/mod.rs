@@ -72,6 +72,9 @@ pub struct Epg<T> {
     // The day when the programs of a service have last been compared with the database and
     // written.  Unless a section is changed or the day changes, they are the same.
     programs_written: HashMap<ServiceId, NaiveDate>,
+    // The time of the programs in the database, with which the recording schedules are updated
+    // even when the programs can't be read.  `None` if it could not be read.
+    program_times: Option<ProgramTimes>,
 
     service_updated: EmitterRegistry<ServicesUpdated>,
     clocks_updated: EmitterRegistry<ClocksUpdated>,
@@ -89,6 +92,7 @@ impl<T> Epg<T> {
             store: None,
             unsaved: Default::default(),
             programs_written: Default::default(),
+            program_times: None,
             programs: Default::default(),
             service_updated: Default::default(),
             clocks_updated: Default::default(),
@@ -275,32 +279,82 @@ impl<T> Epg<T> {
         program.ok_or(Error::ProgramNotFound)
     }
 
-    async fn programs_by_ids(
+    // Programs which don't exist are not contained in the reply.
+    async fn find_programs(
         &self,
         program_ids: Vec<ProgramId>,
-    ) -> Result<HashMap<ProgramId, EpgProgram>, Error> {
+    ) -> Result<HashMap<ProgramId, FoundProgram>, Error> {
         let mut programs = HashMap::new();
         let mut in_database = vec![];
+        let mut times = HashMap::new();
         for program_id in program_ids.into_iter() {
             let (service_id, eid) = program_id.into();
-            match self.programs.get(&service_id) {
-                Some(unsaved) => {
-                    if let Some(program) = unsaved.get(&eid) {
-                        programs.insert(program_id, program.clone());
-                    }
+            if let Some(unsaved) = self.programs.get(&service_id) {
+                if let Some(program) = unsaved.get(&eid) {
+                    programs.insert(program_id, FoundProgram::Full(Box::new(program.clone())));
                 }
-                None => in_database.push(program_id),
+            } else if let Some(ref program_times) = self.program_times {
+                let time = program_times
+                    .get(&service_id)
+                    .and_then(|service| service.get(&eid));
+                if let Some(&time) = time {
+                    times.insert(program_id, time);
+                    in_database.push(program_id);
+                }
+            } else {
+                in_database.push(program_id);
             }
         }
-        if let Some(ref store) = self.store {
-            programs.extend(
-                store
-                    .programs_by_ids(in_database)
-                    .await
-                    .map_err(anyhow::Error::from)?,
-            );
+        let Some(ref store) = self.store else {
+            return Ok(programs);
+        };
+        match store.programs_by_ids(in_database).await {
+            Ok(found) => {
+                programs.extend(found.into_iter().map(|(program_id, program)| {
+                    (program_id, FoundProgram::Full(Box::new(program)))
+                }))
+            }
+            Err(err) if self.program_times.is_some() => {
+                tracing::error!(%err, "Failed to read programs, use only their time");
+            }
+            Err(err) => return Err(anyhow::Error::from(err).into()),
+        }
+        for (program_id, time) in times.into_iter() {
+            programs
+                .entry(program_id)
+                .or_insert(FoundProgram::Time(time));
         }
         Ok(programs)
+    }
+
+    async fn load_program_times(&mut self) {
+        let Some(ref store) = self.store else {
+            return;
+        };
+        match store.program_times().await {
+            Ok(times) => self.program_times = Some(times),
+            Err(err) => tracing::error!(%err, "Failed to load the time of the programs"),
+        }
+    }
+
+    // Must be called before the saved schedules are released.
+    fn update_program_times(&mut self, removed: &[ServiceId], written: &HashSet<ServiceId>) {
+        let Some(ref mut program_times) = self.program_times else {
+            return;
+        };
+        for service_id in removed {
+            program_times.remove(service_id);
+        }
+        for service_id in written {
+            if let Some(schedule) = self.schedules.get(service_id) {
+                let times = schedule
+                    .programs
+                    .iter()
+                    .map(|(&eid, program)| (eid, ProgramTime::from(program)))
+                    .collect();
+                program_times.insert(*service_id, times);
+            }
+        }
     }
 
     // Must be called before other load functions.
@@ -408,6 +462,7 @@ impl<T> Epg<T> {
             }
             self.save_schedules().await;
         }
+        self.load_program_times().await;
         tracing::info!("Loaded schedules");
         Ok(())
     }
@@ -552,6 +607,7 @@ impl<T> Epg<T> {
                     self.unsaved.segments.remove(key);
                 }
                 self.unsaved.removed.clear();
+                self.update_program_times(&removed, &write_programs_of);
                 for service_id in removed {
                     self.programs_written.remove(&service_id);
                 }
@@ -901,8 +957,33 @@ impl ProgramsReader {
 
 // query programs by IDs
 
+/// The time of every program of each service.
+pub(crate) type ProgramTimes = HashMap<ServiceId, HashMap<Eid, ProgramTime>>;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProgramTime {
+    pub start_at: Option<DateTime<Jst>>,
+    pub duration: Option<Duration>,
+}
+
+impl From<&EpgProgram> for ProgramTime {
+    fn from(program: &EpgProgram) -> Self {
+        ProgramTime {
+            start_at: program.start_at,
+            duration: program.duration,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum FoundProgram {
+    Full(Box<EpgProgram>),
+    /// The program exists, but it could not be read from the database.
+    Time(ProgramTime),
+}
+
 #[derive(Message)]
-#[reply(Result<HashMap<ProgramId, EpgProgram>, Error>)]
+#[reply(Result<HashMap<ProgramId, FoundProgram>, Error>)]
 pub struct QueryProgramsByIds {
     pub program_ids: Vec<ProgramId>,
 }
@@ -920,7 +1001,7 @@ where
         _ctx: &mut Context<Self>,
     ) -> <QueryProgramsByIds as Message>::Reply {
         tracing::debug!(msg.name = "QueryProgramsByIds", len = msg.program_ids.len());
-        self.programs_by_ids(msg.program_ids).await
+        self.find_programs(msg.program_ids).await
     }
 }
 
@@ -1938,6 +2019,55 @@ mod tests {
         epg.save_schedules().await;
         assert!(epg.unsaved.segments.is_empty());
         assert_eq!(saved_version(temp_dir.path(), id).await, Some(1));
+    }
+
+    #[test(tokio::test)]
+    async fn test_find_programs_when_programs_cannot_be_read() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let id = ServiceId::from((1, 2));
+        let mut epg = create_epg_with_store(temp_dir.path(), id).await;
+        epg.prepare_schedule(id, Jst::today()).await;
+        let mut section = create_eit_section(id, 1);
+        section.events = vec![EitEvent {
+            event_id: 1.into(),
+            start_time: Some(Jst::now().timestamp_millis()),
+            duration: Some(1_800_000),
+            scrambled: false,
+            descriptors: Vec::new(),
+        }];
+        epg.update_schedule(section);
+        epg.flush_schedule(id).await;
+        let program_ids = vec![
+            ProgramId::from((id, Eid::from(1))),
+            ProgramId::from((id, Eid::from(100))),
+        ];
+
+        let found = epg.find_programs(program_ids.clone()).await.unwrap();
+        assert_eq!(found.len(), 1);
+        let Some(FoundProgram::Full(program)) = found.get(&program_ids[0]) else {
+            panic!("Not read: {found:?}");
+        };
+        let time = ProgramTime::from(program.as_ref());
+
+        // The times have been loaded as they are.
+        let store = epg.store.clone().unwrap();
+        let loaded = store.program_times().await.unwrap();
+        assert_eq!(loaded[&id][&Eid::from(1)], time);
+        assert_eq!(
+            epg.program_times.as_ref().unwrap()[&id][&Eid::from(1)],
+            time
+        );
+
+        let conn = rusqlite::Connection::open(temp_dir.path().join("epg.sqlite3")).unwrap();
+        conn.execute_batch("ALTER TABLE programs RENAME TO renamed")
+            .unwrap();
+        let found = epg.find_programs(program_ids.clone()).await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert_matches!(found.get(&program_ids[0]), Some(&FoundProgram::Time(t)) if t == time);
+
+        // Without the times, the failure must be reported.
+        epg.program_times = None;
+        assert!(epg.find_programs(program_ids).await.is_err());
     }
 
     #[test(tokio::test)]

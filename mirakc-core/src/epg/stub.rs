@@ -122,7 +122,7 @@ impl Call<QueryProgramsByIds> for EpgStub {
             let (service_id, eid) = program_id.into();
             if let Ok(service_programs) = self.call(QueryPrograms { service_id }).await? {
                 if let Some(program) = service_programs.get(&eid) {
-                    programs.insert(program_id, program.clone());
+                    programs.insert(program_id, FoundProgram::Full(Box::new(program.clone())));
                 }
             }
         }

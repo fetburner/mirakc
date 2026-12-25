@@ -44,6 +44,7 @@ use crate::config::Config;
 use crate::epg;
 use crate::epg::EpgProgram;
 use crate::epg::EpgService;
+use crate::epg::FoundProgram;
 use crate::epg::QueryClock;
 use crate::epg::QueryProgramsByIds;
 use crate::epg::QueryService;
@@ -2978,7 +2979,14 @@ where
 
         for program_id in program_ids {
             let program = match programs.get(&program_id) {
-                Some(program) => program,
+                Some(FoundProgram::Full(program)) => program.as_ref().clone(),
+                // Apply the change of the time, and keep the other fields.
+                Some(&FoundProgram::Time(time)) => {
+                    let mut program = self.schedules[&program_id].program.clone();
+                    program.start_at = time.start_at;
+                    program.duration = time.duration;
+                    program
+                }
                 None => {
                     removed.push(program_id);
                     changed = true;
@@ -3004,7 +3012,7 @@ where
                         );
                         schedule.state = RecordingScheduleState::Scheduled;
                     }
-                    schedule.program = program.clone();
+                    schedule.program = program;
                     changed = true;
                 }
             }

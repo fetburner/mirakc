@@ -12,6 +12,9 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
+use chrono::Duration;
+use chrono::TimeZone;
+use chrono_jst::Jst;
 use indexmap::IndexMap;
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
@@ -22,6 +25,8 @@ use rusqlite::params;
 use super::EpgProgram;
 use super::EpgSchedule;
 use super::EpgSegment;
+use super::ProgramTime;
+use super::ProgramTimes;
 use crate::config::SqliteConfig;
 use crate::models::Eid;
 use crate::models::MirakurunProgram;
@@ -198,6 +203,36 @@ impl Store {
                     |row| Ok(row.get_ref(0)?.as_str()?.as_bytes().to_vec()),
                 )
                 .optional()
+            })
+            .await
+    }
+
+    /// The time of every program, which is kept in memory.
+    pub async fn program_times(&self) -> Result<ProgramTimes> {
+        self.db
+            .read(|tx| {
+                let mut stmt = tx.prepare(
+                    "SELECT program_id, json_extract(data, '$.start_at'), \
+                     json_extract(data, '$.duration') FROM programs",
+                )?;
+                let mut rows = stmt.query([])?;
+                let mut times = ProgramTimes::new();
+                while let Some(row) = rows.next()? {
+                    let program_id = ProgramId::from(row.get::<_, i64>(0)? as u64);
+                    let time = ProgramTime {
+                        start_at: row
+                            .get::<_, Option<i64>>(1)?
+                            .and_then(|ms| Jst.timestamp_millis_opt(ms).single()),
+                        duration: row
+                            .get::<_, Option<i64>>(2)?
+                            .and_then(Duration::try_milliseconds),
+                    };
+                    times
+                        .entry(ServiceId::from(program_id))
+                        .or_default()
+                        .insert(program_id.eid(), time);
+                }
+                Ok(times)
             })
             .await
     }
