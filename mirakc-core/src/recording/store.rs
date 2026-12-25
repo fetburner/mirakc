@@ -268,17 +268,33 @@ impl Store {
         Ok(rows)
     }
 
-    /// The IDs and the JSON data of all the records, in the order of the IDs.
-    pub async fn records(&mut self, config: &Config) -> Result<Vec<(String, String)>, StoreError> {
+    /// Calls `f` with the ID and the JSON data of each record, in the order of the IDs, and
+    /// collects what it returns.
+    ///
+    /// `f` is called while the rows are read, on the thread which reads the database, so that the
+    /// data of all the records are never kept in memory at once.
+    pub async fn scan_records<T, F>(
+        &mut self,
+        config: &Config,
+        mut f: F,
+    ) -> Result<Vec<T>, StoreError>
+    where
+        T: Send + 'static,
+        F: FnMut(String, &str) -> Option<T> + Send + 'static,
+    {
         let db = self.records_database(config)?;
-        let rows = db
-            .read(|tx| {
-                tx.prepare("SELECT id, data FROM records ORDER BY id")?
-                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-                    .collect()
+        let items = db
+            .read(move |tx| {
+                let mut stmt = tx.prepare("SELECT id, data FROM records ORDER BY id")?;
+                let mut rows = stmt.query([])?;
+                let mut items = vec![];
+                while let Some(row) = rows.next()? {
+                    items.extend(f(row.get(0)?, row.get_ref(1)?.as_str()?));
+                }
+                Ok(items)
             })
             .await?;
-        Ok(rows)
+        Ok(items)
     }
 
     /// The JSON data of a record.

@@ -463,19 +463,6 @@ impl<T, E, O> RecordingManager<T, E, O> {
         }
     }
 
-    // Broken records are returned as errors with their IDs.
-    async fn load_records(&mut self) -> Result<Vec<(RecordId, serde_json::Result<Record>)>, Error> {
-        let rows = self
-            .store
-            .records(&self.config)
-            .await
-            .map_err(std::io::Error::other)?;
-        Ok(rows
-            .into_iter()
-            .map(|(id, data)| (RecordId::from(id), serde_json::from_str(&data)))
-            .collect())
-    }
-
     // Update record aggressively.
     // If the record has been broken, it will be overwritten if possible.
     async fn update_record(&mut self, program_id: ProgramId) {
@@ -577,12 +564,17 @@ impl<T, E, O> RecordingManager<T, E, O> {
 
     async fn report_mismatches<C: Spawn>(&mut self, ctx: &C) {
         // Broken records are reported by `check_records()`.
-        let contents: HashSet<PathBuf> = match self.load_records().await {
-            Ok(records) => records
-                .into_iter()
-                .filter_map(|(_, record)| record.ok())
-                .map(|record| make_content_path(&self.config, &record).unwrap())
-                .collect(),
+        // Only what's needed is kept of each record.  See `scan_records`.
+        let config = self.config.clone();
+        let contents = self
+            .store
+            .scan_records(&self.config, move |_, data| {
+                let record: Record = serde_json::from_str(data).ok()?;
+                Some(make_content_path(&config, &record).unwrap())
+            })
+            .await;
+        let contents: HashSet<PathBuf> = match contents {
+            Ok(contents) => contents.into_iter().collect(),
             Err(err) => {
                 tracing::error!(%err, "Failed to load records");
                 return;
@@ -605,8 +597,28 @@ impl<T, E, O> RecordingManager<T, E, O> {
     // Returns requests for the records whose SHA-256 has not yet been calculated.
     async fn check_records(&mut self) -> Vec<CalculateSha256> {
         debug_assert!(self.config.recording.is_records_api_enabled());
-        let records = match self.load_records().await {
-            Ok(records) => records,
+        let config = self.config.clone();
+        // `Err` is a broken record.
+        let results = self
+            .store
+            .scan_records(&self.config, move |record_id, data| {
+                let record: Record = match serde_json::from_str(data) {
+                    Ok(record) => record,
+                    Err(err) => return Some(Err((RecordId::from(record_id), err))),
+                };
+                // Nothing to do if it has been calculated or there is no content file.
+                if record.content_sha256.is_some() || content_size(&config, &record).is_none() {
+                    return None;
+                }
+                let content_path = make_content_path(&config, &record).unwrap();
+                Some(Ok(CalculateSha256 {
+                    record_id: record.id,
+                    content_path,
+                }))
+            })
+            .await;
+        let results = match results {
+            Ok(results) => results,
             Err(err) => {
                 tracing::error!(%err, "Failed to load records");
                 return vec![];
@@ -614,23 +626,14 @@ impl<T, E, O> RecordingManager<T, E, O> {
         };
 
         let mut requests = vec![];
-        for (record_id, record) in records {
-            let record = match record {
-                Ok(record) => record,
-                Err(err) => {
+        for result in results {
+            match result {
+                Ok(request) => requests.push(request),
+                Err((record_id, err)) => {
                     const MSG: &str = "Broken record";
                     tracing::warn!(%err, %record_id, MSG);
                     self.emit_record_broken(record_id, MSG).await;
-                    continue;
                 }
-            };
-            // Nothing to do if it has been calculated or there is no content file.
-            if record.content_sha256.is_none() && content_size(&self.config, &record).is_some() {
-                let content_path = make_content_path(&self.config, &record).unwrap();
-                requests.push(CalculateSha256 {
-                    record_id: record.id.clone(),
-                    content_path,
-                });
             }
         }
 
@@ -1890,16 +1893,25 @@ impl<T, E, O> RecordingManager<T, E, O> {
             return Err(Error::WrongConfig("config.recording.records-dir"));
         }
 
-        let mut records = vec![];
-        for (record_id, record) in self.load_records().await? {
-            match record {
-                Ok(record) => {
-                    let size = content_size(&self.config, &record);
-                    records.push((record, size));
-                }
-                Err(err) => tracing::warn!(%record_id, %err, "Failed to load, skip"),
-            }
-        }
+        // Each record is made into an item of the response as it's read.  See `scan_records`.
+        let config = self.config.clone();
+        let records = self
+            .store
+            .scan_records(
+                &self.config,
+                move |record_id, data| match serde_json::from_str::<Record>(data) {
+                    Ok(record) => {
+                        let size = content_size(&config, &record);
+                        Some((record, size))
+                    }
+                    Err(err) => {
+                        tracing::warn!(%record_id, %err, "Failed to load, skip");
+                        None
+                    }
+                },
+            )
+            .await
+            .map_err(std::io::Error::other)?;
 
         Ok(records)
     }
@@ -2209,11 +2221,26 @@ where
                 // Sending many messages in the message handler may cause a dead lock
                 // when the number of messages to be sent is larger than the capacity
                 // of the emitter's channel.  See the issue #705 for example.
-                let records = self.load_records().await.unwrap_or_else(|err| {
-                    tracing::error!(%err, "Failed to load records");
-                    vec![]
-                });
-                let task = Self::emit_record_saved_for_each_record(records, emitter.clone());
+                let messages = self
+                    .store
+                    .scan_records(&self.config, |record_id, data| {
+                        match serde_json::from_str::<Record>(data) {
+                            Ok(record) => Some(RecordSaved {
+                                record_id: record.id,
+                                recording_status: record.recording_status,
+                            }),
+                            Err(err) => {
+                                tracing::error!(%record_id, %err, "Failed to load, skip");
+                                None
+                            }
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|err| {
+                        tracing::error!(%err, "Failed to load records");
+                        vec![]
+                    });
+                let task = Self::emit_record_saved_for_each_record(messages, emitter.clone());
                 ctx.spawn_task(task);
                 let id = self.record_saved.register(emitter);
                 tracing::debug!(msg.name = "RegisterEmitter::RecordSaved", id);
@@ -2249,20 +2276,11 @@ where
 
 impl<T, E, O> RecordingManager<T, E, O> {
     async fn emit_record_saved_for_each_record(
-        records: Vec<(RecordId, serde_json::Result<Record>)>,
+        messages: Vec<RecordSaved>,
         emitter: Emitter<RecordSaved>,
     ) {
-        for (record_id, record) in records {
-            match record {
-                Ok(record) => {
-                    let msg = RecordSaved {
-                        record_id: record.id,
-                        recording_status: record.recording_status,
-                    };
-                    emitter.emit(msg).await;
-                }
-                Err(err) => tracing::error!(%record_id, %err, "Failed to load, skip"),
-            }
+        for msg in messages {
+            emitter.emit(msg).await;
         }
     }
 }
