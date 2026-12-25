@@ -45,7 +45,7 @@ use crate::epg;
 use crate::epg::EpgProgram;
 use crate::epg::EpgService;
 use crate::epg::QueryClock;
-use crate::epg::QueryPrograms;
+use crate::epg::QueryProgramsByIds;
 use crate::epg::QueryService;
 use crate::error::Error;
 use crate::file_util;
@@ -652,7 +652,7 @@ where
     T: TriggerFactory<StopStreaming>,
     E: Send + Sync + 'static,
     E: Call<QueryClock>,
-    E: Call<QueryPrograms>,
+    E: Call<QueryProgramsByIds>,
     E: Call<QueryService>,
     E: Call<epg::RegisterEmitter>,
     O: Clone + Send + Sync + 'static,
@@ -762,7 +762,7 @@ where
     T: TriggerFactory<StopStreaming>,
     E: Send + Sync + 'static,
     E: Call<QueryClock>,
-    E: Call<QueryPrograms>,
+    E: Call<QueryProgramsByIds>,
     E: Call<QueryService>,
     E: Call<epg::RegisterEmitter>,
     O: Clone + Send + Sync + 'static,
@@ -817,7 +817,7 @@ where
     T: TriggerFactory<StopStreaming>,
     E: Send + Sync + 'static,
     E: Call<QueryClock>,
-    E: Call<QueryPrograms>,
+    E: Call<QueryProgramsByIds>,
     E: Call<QueryService>,
     E: Call<epg::RegisterEmitter>,
     O: Clone + Send + Sync + 'static,
@@ -859,7 +859,7 @@ where
     T: TriggerFactory<StopStreaming>,
     E: Send + Sync + 'static,
     E: Call<QueryClock>,
-    E: Call<QueryPrograms>,
+    E: Call<QueryProgramsByIds>,
     E: Call<QueryService>,
     E: Call<epg::RegisterEmitter>,
     O: Clone + Send + Sync + 'static,
@@ -979,7 +979,7 @@ where
     T: TriggerFactory<StopStreaming>,
     E: Send + Sync + 'static,
     E: Call<QueryClock>,
-    E: Call<QueryPrograms>,
+    E: Call<QueryProgramsByIds>,
     E: Call<QueryService>,
     E: Call<epg::RegisterEmitter>,
     O: Clone + Send + Sync + 'static,
@@ -1074,7 +1074,7 @@ where
     T: TriggerFactory<StopStreaming>,
     E: Send + Sync + 'static,
     E: Call<QueryClock>,
-    E: Call<QueryPrograms>,
+    E: Call<QueryProgramsByIds>,
     E: Call<QueryService>,
     E: Call<epg::RegisterEmitter>,
     O: Clone + Send + Sync + 'static,
@@ -1180,7 +1180,7 @@ where
     T: TriggerFactory<StopStreaming>,
     E: Send + Sync + 'static,
     E: Call<QueryClock>,
-    E: Call<QueryPrograms>,
+    E: Call<QueryProgramsByIds>,
     E: Call<QueryService>,
     E: Call<epg::RegisterEmitter>,
     O: Clone + Send + Sync + 'static,
@@ -1217,7 +1217,7 @@ where
     T: TriggerFactory<StopStreaming>,
     E: Send + Sync + 'static,
     E: Call<QueryClock>,
-    E: Call<QueryPrograms>,
+    E: Call<QueryProgramsByIds>,
     E: Call<QueryService>,
     E: Call<epg::RegisterEmitter>,
     O: Clone + Send + Sync + 'static,
@@ -1254,7 +1254,7 @@ where
     T: TriggerFactory<StopStreaming>,
     E: Send + Sync + 'static,
     E: Call<QueryClock>,
-    E: Call<QueryPrograms>,
+    E: Call<QueryProgramsByIds>,
     E: Call<QueryService>,
     E: Call<epg::RegisterEmitter>,
     O: Clone + Send + Sync + 'static,
@@ -1290,7 +1290,7 @@ where
     T: TriggerFactory<StopStreaming>,
     E: Send + Sync + 'static,
     E: Call<QueryClock>,
-    E: Call<QueryPrograms>,
+    E: Call<QueryProgramsByIds>,
     E: Call<QueryService>,
     E: Call<epg::RegisterEmitter>,
     O: Clone + Send + Sync + 'static,
@@ -1326,7 +1326,7 @@ where
     T: TriggerFactory<StopStreaming>,
     E: Send + Sync + 'static,
     E: Call<QueryClock>,
-    E: Call<QueryPrograms>,
+    E: Call<QueryProgramsByIds>,
     E: Call<QueryService>,
     E: Call<epg::RegisterEmitter>,
     O: Clone + Send + Sync + 'static,
@@ -1424,7 +1424,7 @@ where
     T: TriggerFactory<StopStreaming>,
     E: Send + Sync + 'static,
     E: Call<QueryClock>,
-    E: Call<QueryPrograms>,
+    E: Call<QueryProgramsByIds>,
     E: Call<QueryService>,
     E: Call<epg::RegisterEmitter>,
     O: Clone + Send + Sync + 'static,
@@ -1468,7 +1468,7 @@ where
     T: TriggerFactory<StopStreaming>,
     E: Send + Sync + 'static,
     E: Call<QueryClock>,
-    E: Call<QueryPrograms>,
+    E: Call<QueryProgramsByIds>,
     E: Call<QueryService>,
     E: Call<epg::RegisterEmitter>,
     O: Clone + Send + Sync + 'static,
@@ -1495,7 +1495,7 @@ where
     T: TriggerFactory<StopStreaming>,
     E: Send + Sync + 'static,
     E: Call<QueryClock>,
-    E: Call<QueryPrograms>,
+    E: Call<QueryProgramsByIds>,
     E: Call<QueryService>,
     E: Call<epg::RegisterEmitter>,
     O: Clone + Send + Sync + 'static,
@@ -1638,7 +1638,7 @@ where
     T: TriggerFactory<StopStreaming>,
     E: Send + Sync + 'static,
     E: Call<QueryClock>,
-    E: Call<QueryPrograms>,
+    E: Call<QueryProgramsByIds>,
     E: Call<QueryService>,
     E: Call<epg::RegisterEmitter>,
     O: Clone + Send + Sync + 'static,
@@ -1871,7 +1871,7 @@ where
     T: TriggerFactory<StopStreaming>,
     E: Send + Sync + 'static,
     E: Call<QueryClock>,
-    E: Call<QueryPrograms>,
+    E: Call<QueryProgramsByIds>,
     E: Call<QueryService>,
     E: Call<epg::RegisterEmitter>,
     O: Clone + Send + Sync + 'static,
@@ -1934,7 +1934,7 @@ where
     T: TriggerFactory<StopStreaming>,
     E: Send + Sync + 'static,
     E: Call<QueryClock>,
-    E: Call<QueryPrograms>,
+    E: Call<QueryProgramsByIds>,
     E: Call<QueryService>,
     E: Call<epg::RegisterEmitter>,
     O: Clone + Send + Sync + 'static,
@@ -1980,7 +1980,7 @@ where
     T: TriggerFactory<StopStreaming>,
     E: Send + Sync + 'static,
     E: Call<QueryClock>,
-    E: Call<QueryPrograms>,
+    E: Call<QueryProgramsByIds>,
     E: Call<QueryService>,
     E: Call<epg::RegisterEmitter>,
     O: Clone + Send + Sync + 'static,
@@ -2106,7 +2106,7 @@ where
     T: TriggerFactory<StopStreaming>,
     E: Send + Sync + 'static,
     E: Call<QueryClock>,
-    E: Call<QueryPrograms>,
+    E: Call<QueryProgramsByIds>,
     E: Call<QueryService>,
     E: Call<epg::RegisterEmitter>,
     O: Clone + Send + Sync + 'static,
@@ -2175,7 +2175,7 @@ where
     T: TriggerFactory<StopStreaming>,
     E: Send + Sync + 'static,
     E: Call<QueryClock>,
-    E: Call<QueryPrograms>,
+    E: Call<QueryProgramsByIds>,
     E: Call<QueryService>,
     E: Call<epg::RegisterEmitter>,
     O: Clone + Send + Sync + 'static,
@@ -2297,7 +2297,7 @@ where
     T: TriggerFactory<StopStreaming>,
     E: Send + Sync + 'static,
     E: Call<QueryClock>,
-    E: Call<QueryPrograms>,
+    E: Call<QueryProgramsByIds>,
     E: Call<QueryService>,
     E: Call<epg::RegisterEmitter>,
     O: Clone + Send + Sync + 'static,
@@ -2336,7 +2336,7 @@ where
     T: TriggerFactory<StopStreaming>,
     E: Send + Sync + 'static,
     E: Call<QueryClock>,
-    E: Call<QueryPrograms>,
+    E: Call<QueryProgramsByIds>,
     E: Call<QueryService>,
     E: Call<epg::RegisterEmitter>,
     O: Clone + Send + Sync + 'static,
@@ -2406,7 +2406,7 @@ where
     T: TriggerFactory<StopStreaming>,
     E: Send + Sync + 'static,
     E: Call<QueryClock>,
-    E: Call<QueryPrograms>,
+    E: Call<QueryProgramsByIds>,
     E: Call<QueryService>,
     E: Call<epg::RegisterEmitter>,
     O: Clone + Send + Sync + 'static,
@@ -2452,7 +2452,7 @@ where
     T: TriggerFactory<StopStreaming>,
     E: Send + Sync + 'static,
     E: Call<QueryClock>,
-    E: Call<QueryPrograms>,
+    E: Call<QueryProgramsByIds>,
     E: Call<QueryService>,
     E: Call<epg::RegisterEmitter>,
     O: Clone + Send + Sync + 'static,
@@ -2619,7 +2619,7 @@ where
     T: TriggerFactory<StopStreaming>,
     E: Send + Sync + 'static,
     E: Call<QueryClock>,
-    E: Call<QueryPrograms>,
+    E: Call<QueryProgramsByIds>,
     E: Call<QueryService>,
     E: Call<epg::RegisterEmitter>,
     O: Clone + Send + Sync + 'static,
@@ -2737,7 +2737,7 @@ where
     T: TriggerFactory<StopStreaming>,
     E: Send + Sync + 'static,
     E: Call<QueryClock>,
-    E: Call<QueryPrograms>,
+    E: Call<QueryProgramsByIds>,
     E: Call<QueryService>,
     E: Call<epg::RegisterEmitter>,
     O: Clone + Send + Sync + 'static,
@@ -2785,7 +2785,7 @@ where
     T: TriggerFactory<StopStreaming>,
     E: Send + Sync + 'static,
     E: Call<QueryClock>,
-    E: Call<QueryPrograms>,
+    E: Call<QueryProgramsByIds>,
     E: Call<QueryService>,
     E: Call<epg::RegisterEmitter>,
     O: Clone + Send + Sync + 'static,
@@ -2836,7 +2836,7 @@ where
     T: TriggerFactory<StopStreaming>,
     E: Send + Sync + 'static,
     E: Call<QueryClock>,
-    E: Call<QueryPrograms>,
+    E: Call<QueryProgramsByIds>,
     E: Call<QueryService>,
     E: Call<epg::RegisterEmitter>,
     O: Clone + Send + Sync + 'static,
@@ -2910,7 +2910,7 @@ where
     T: TriggerFactory<StopStreaming>,
     E: Send + Sync + 'static,
     E: Call<QueryClock>,
-    E: Call<QueryPrograms>,
+    E: Call<QueryProgramsByIds>,
     E: Call<QueryService>,
     E: Call<epg::RegisterEmitter>,
     O: Clone + Send + Sync + 'static,
@@ -2932,7 +2932,7 @@ where
 
 impl<T, E, O> RecordingManager<T, E, O>
 where
-    E: Call<QueryPrograms>,
+    E: Call<QueryProgramsByIds>,
 {
     async fn update_schedules_by_epg_programs(
         &mut self,
@@ -2940,22 +2940,27 @@ where
         service_id: ServiceId,
     ) -> bool {
         // Reading the programs of a service may be costly.
-        let num_schedules = self
+        // Only the programs of the schedules are read, which may be costly.
+        let program_ids = self
             .schedules
             .iter()
             .filter(|&(&program_id, schedule)| {
                 ServiceId::from(program_id) == service_id && !schedule.is_recording()
             })
-            .count();
-        if num_schedules == 0 {
+            .map(|(&program_id, _)| program_id)
+            .collect_vec();
+        if program_ids.is_empty() {
             return false;
         }
+        let num_schedules = program_ids.len();
         // For the measurement of #18.
         let started = std::time::Instant::now();
 
         let programs = match self
             .epg
-            .call(QueryPrograms { service_id })
+            .call(QueryProgramsByIds {
+                program_ids: program_ids.clone(),
+            })
             .await
             .map_err(Error::from)
             .and_then(|result| result)
@@ -2971,17 +2976,8 @@ where
         let mut removed = vec![];
         let mut rescheduled = vec![];
 
-        let program_ids = self
-            .schedules
-            .iter()
-            .filter(|&(&program_id, schedule)| {
-                ServiceId::from(program_id) == service_id && !schedule.is_recording()
-            })
-            .map(|(&program_id, _)| program_id)
-            .collect_vec();
-
         for program_id in program_ids {
-            let program = match programs.get(&program_id.eid()) {
+            let program = match programs.get(&program_id) {
                 Some(program) => program,
                 None => {
                     removed.push(program_id);
@@ -3053,7 +3049,7 @@ where
     T: TriggerFactory<StopStreaming>,
     E: Send + Sync + 'static,
     E: Call<QueryClock>,
-    E: Call<QueryPrograms>,
+    E: Call<QueryProgramsByIds>,
     E: Call<QueryService>,
     E: Call<epg::RegisterEmitter>,
     O: Clone + Send + Sync + 'static,

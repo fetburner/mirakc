@@ -275,6 +275,34 @@ impl<T> Epg<T> {
         program.ok_or(Error::ProgramNotFound)
     }
 
+    async fn programs_by_ids(
+        &self,
+        program_ids: Vec<ProgramId>,
+    ) -> Result<HashMap<ProgramId, EpgProgram>, Error> {
+        let mut programs = HashMap::new();
+        let mut in_database = vec![];
+        for program_id in program_ids.into_iter() {
+            let (service_id, eid) = program_id.into();
+            match self.programs.get(&service_id) {
+                Some(unsaved) => {
+                    if let Some(program) = unsaved.get(&eid) {
+                        programs.insert(program_id, program.clone());
+                    }
+                }
+                None => in_database.push(program_id),
+            }
+        }
+        if let Some(ref store) = self.store {
+            programs.extend(
+                store
+                    .programs_by_ids(in_database)
+                    .await
+                    .map_err(anyhow::Error::from)?,
+            );
+        }
+        Ok(programs)
+    }
+
     // Must be called before other load functions.
     fn load_services(&mut self) -> Result<(), Error> {
         let channels: Vec<EpgChannel> = self
@@ -868,6 +896,31 @@ impl ProgramsReader {
                 .map(|service_id| self.programs.get(service_id).cloned().unwrap_or_default())
                 .collect()),
         }
+    }
+}
+
+// query programs by IDs
+
+#[derive(Message)]
+#[reply(Result<HashMap<ProgramId, EpgProgram>, Error>)]
+pub struct QueryProgramsByIds {
+    pub program_ids: Vec<ProgramId>,
+}
+
+#[async_trait]
+impl<T> Handler<QueryProgramsByIds> for Epg<T>
+where
+    T: Clone + Send + Sync + 'static,
+    T: Call<StartStreaming>,
+    T: TriggerFactory<StopStreaming>,
+{
+    async fn handle(
+        &mut self,
+        msg: QueryProgramsByIds,
+        _ctx: &mut Context<Self>,
+    ) -> <QueryProgramsByIds as Message>::Reply {
+        tracing::debug!(msg.name = "QueryProgramsByIds", len = msg.program_ids.len());
+        self.programs_by_ids(msg.program_ids).await
     }
 }
 

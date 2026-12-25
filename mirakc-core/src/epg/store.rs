@@ -202,6 +202,30 @@ impl Store {
             .await
     }
 
+    /// The programs of the IDs which exist, read in one transaction.
+    pub async fn programs_by_ids(
+        &self,
+        program_ids: Vec<ProgramId>,
+    ) -> Result<HashMap<ProgramId, EpgProgram>> {
+        self.db
+            .read(move |tx| {
+                let mut stmt = tx.prepare("SELECT data FROM programs WHERE program_id = ?1")?;
+                let mut programs = HashMap::new();
+                for program_id in program_ids.into_iter() {
+                    let program = stmt
+                        .query_row([program_id.value() as i64], |row| {
+                            parse_program(row.get_ref(0)?.as_str()?)
+                        })
+                        .optional()?;
+                    if let Some(program) = program {
+                        programs.insert(program_id, program);
+                    }
+                }
+                Ok(programs)
+            })
+            .await
+    }
+
     pub async fn program(&self, program_id: ProgramId) -> Result<Option<EpgProgram>> {
         self.db
             .read(move |tx| {
