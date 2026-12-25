@@ -333,7 +333,7 @@ impl<T> Epg<T> {
         Ok(())
     }
 
-    async fn open_store(&mut self, path: &Path) -> Result<Vec<ServiceId>, crate::sqlite::Error> {
+    async fn open_store(&mut self, path: &Path) -> anyhow::Result<Vec<ServiceId>> {
         let store = Store::open(path, &self.config.epg.sqlite)?;
         let service_ids = store.service_ids().await?;
         self.store = Some(store);
@@ -1591,16 +1591,18 @@ mod tests {
         epg.prepare_schedule(id, Jst::today()).await;
         epg.update_schedule(create_eit_section(id, 1));
 
-        let conn = rusqlite::Connection::open(temp_dir.path().join("epg.sqlite3")).unwrap();
-        conn.execute_batch("ALTER TABLE segments RENAME TO renamed")
-            .unwrap();
+        // A directory which cannot be replaced with the file.
+        let path = temp_dir
+            .path()
+            .join("epg-sections")
+            .join(format!("{}.json", id.value()));
+        std::fs::create_dir_all(path.join("child")).unwrap();
         epg.save_schedules().await;
         assert_eq!(epg.unsaved.segments.len(), 1);
         assert_eq!(memory_version(&epg, id), 1);
 
         // Saved next time.
-        conn.execute_batch("ALTER TABLE renamed RENAME TO segments")
-            .unwrap();
+        std::fs::remove_dir_all(&path).unwrap();
         epg.save_schedules().await;
         assert!(epg.unsaved.segments.is_empty());
         assert_eq!(saved_version(temp_dir.path(), id).await, Some(1));
@@ -1636,19 +1638,6 @@ mod tests {
         schedule.update(create_eit_section(id, 2));
         assert!(file_util::save_json(vec![(id, &schedule)], &json_path));
         create_epg_with_store(temp_dir.path(), id).await;
-        assert_eq!(saved_version(temp_dir.path(), id).await, Some(1));
-    }
-
-    #[test(tokio::test)]
-    async fn test_broken_database_is_removed() {
-        let temp_dir = tempfile::TempDir::new().unwrap();
-        let id = ServiceId::from((1, 2));
-        std::fs::write(temp_dir.path().join("epg.sqlite3"), [0xFF; 4096]).unwrap();
-
-        let mut epg = create_epg_with_store(temp_dir.path(), id).await;
-        epg.prepare_schedule(id, Jst::today()).await;
-        epg.update_schedule(create_eit_section(id, 1));
-        epg.save_schedules().await;
         assert_eq!(saved_version(temp_dir.path(), id).await, Some(1));
     }
 
