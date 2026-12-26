@@ -2949,6 +2949,9 @@ impl<T, E, O> RecordingManager<T, E, O> {
                 }
                 None if self.listed_services.contains(&service_id) => {
                     tracing::warn!(%schedule.program.id, "Removed from EPG");
+                    schedule.state = RecordingScheduleState::Failed;
+                    schedule.failure_reason = Some(RecordingFailureReason::RemovedFromEpg);
+                    self.history.push(schedule.clone());
                     removed.push(program_id);
                     changed = true;
                     false
@@ -2957,7 +2960,6 @@ impl<T, E, O> RecordingManager<T, E, O> {
             }
         });
 
-        // TODO: add removed schedule to the history.
         for &program_id in removed.iter() {
             if self.recorders.contains_key(&program_id) {
                 let _ = self.stop_recorder(program_id);
