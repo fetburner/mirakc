@@ -1,9 +1,21 @@
-Store::load と EpgSchedule::collect_programs に時間のログを一時的に足して、update-schedules の
-job ごとに合計した（コードは含めない）。サービス 66 件。changed は EIT を切り替えた job。
-"cpu" はサーバーのプロセスの CPU 時間。
+Store::load と EpgSchedule::collect_programs に時間のログを一時的に足して（collect-probe.patch）、
+update-schedules の job ごとに合計した（collect-probe.py）。サービス 66 件。changed は EIT を
+切り替えた job。最初の 1 行は job の前の値（すべて 0）なので除いた。"cpu" はサーバーのプロセスの CPU 時間、"load"、"decode"、"collect" は経過時間。
+
+    git apply bench/results/18/collect-probe.patch && cargo build --release -p mirakc
+    python3 bench/results/18/collect-probe.py target/release/mirakc bench
 
 changed: cpu 470 ms, load 111 ms (decode 70 ms, 23.9 MB), collect 18 ms, loads 66
 unchanged: cpu 410 ms, load 136 ms (decode 91 ms, 23.9 MB), collect 21 ms, loads 66
 changed: cpu 600 ms, load 152 ms (decode 100 ms, 23.9 MB), collect 26 ms, loads 66
 unchanged: cpu 430 ms, load 142 ms (decode 95 ms, 23.9 MB), collect 23 ms, loads 66
 changed: cpu 610 ms, load 155 ms (decode 101 ms, 23.9 MB), collect 25 ms, loads 66
+
+同じ手順の 2 回目（2026-12-27、同じ仮想マシン）:
+
+unchanged: cpu 280 ms, load 92 ms (decode 60 ms, 23.9 MB), collect 15 ms, loads 66
+changed: cpu 380 ms, load 87 ms (decode 55 ms, 23.9 MB), collect 14 ms, loads 66
+unchanged: cpu 250 ms, load 86 ms (decode 55 ms, 23.9 MB), collect 12 ms, loads 66
+changed: cpu 380 ms, load 92 ms (decode 59 ms, 23.9 MB), collect 15 ms, loads 66
+unchanged: cpu 270 ms, load 87 ms (decode 56 ms, 23.9 MB), collect 14 ms, loads 66
+changed: cpu 360 ms, load 88 ms (decode 54 ms, 23.9 MB), collect 14 ms, loads 66

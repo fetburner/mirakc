@@ -1,0 +1,53 @@
+diff --git a/mirakc-core/src/epg/mod.rs b/mirakc-core/src/epg/mod.rs
+index bae59e6..f4c63af 100644
+--- a/mirakc-core/src/epg/mod.rs
++++ b/mirakc-core/src/epg/mod.rs
+@@ -236,7 +236,9 @@ impl<T> Epg<T> {
+             return 0;
+         };
+         let schedule = Arc::make_mut(schedule);
++        let started = std::time::Instant::now();
+         schedule.collect_programs();
++        tracing::info!(collect_us = started.elapsed().as_micros() as u64, "PROBE collect");
+         // With the database, they are released once they have been written there.
+         self.programs.insert(service_id, schedule.programs.clone());
+         schedule.programs.len()
+diff --git a/mirakc-core/src/epg/store.rs b/mirakc-core/src/epg/store.rs
+index 58a4acc..4c300f8 100644
+--- a/mirakc-core/src/epg/store.rs
++++ b/mirakc-core/src/epg/store.rs
+@@ -243,6 +243,9 @@ impl Store {
+     pub async fn load(&self, service_id: ServiceId) -> Result<EpgSchedule> {
+         self.db
+             .read(move |tx| {
++                let started = std::time::Instant::now();
++                let mut decode = std::time::Duration::ZERO;
++                let mut bytes = 0;
+                 let mut schedule = EpgSchedule::new(service_id);
+                 let mut stmt =
+                     tx.prepare("SELECT unit, segment, data FROM segments WHERE service_id = ?1")?;
+@@ -251,6 +254,8 @@ impl Store {
+                     let unit: usize = row.get::<_, i64>(0)? as usize;
+                     let segment: usize = row.get::<_, i64>(1)? as usize;
+                     let data = row.get_ref(2)?.as_str()?;
++                    bytes += data.len();
++                    let t = std::time::Instant::now();
+                     let data: EpgSegment = match serde_json::from_str(data) {
+                         Ok(data) => data,
+                         Err(err) => {
+@@ -258,6 +263,7 @@ impl Store {
+                             continue;
+                         }
+                     };
++                    decode += t.elapsed();
+                     let slot = schedule
+                         .units
+                         .get_mut(unit)
+@@ -266,6 +272,7 @@ impl Store {
+                         *slot = data;
+                     }
+                 }
++                tracing::info!(load_us = started.elapsed().as_micros() as u64, decode_us = decode.as_micros() as u64, bytes, "PROBE load");
+                 Ok(schedule)
+             })
+             .await
