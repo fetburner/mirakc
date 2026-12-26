@@ -84,8 +84,13 @@ pub(super) struct Store {
 
 impl Store {
     pub fn open(path: &Path, config: &SqliteConfig) -> Result<Self> {
-        let db = Database::open_with(path, config, migrate)?;
-        let bulk = Database::open_with(path, config, migrate)?;
+        // `cache_size` is the total of all the connections of both.
+        let config = SqliteConfig {
+            cache_size: config.cache_size / 2,
+            ..config.clone()
+        };
+        let db = Database::open_with(path, &config, migrate)?;
+        let bulk = Database::open_with(path, &config, migrate)?;
         Ok(Store { db, bulk })
     }
 
@@ -193,6 +198,30 @@ impl Store {
                     |row| Ok(row.get_ref(0)?.as_str()?.as_bytes().to_vec()),
                 )
                 .optional()
+            })
+            .await
+    }
+
+    /// The programs of the IDs which exist, read in one transaction.
+    pub async fn programs_by_ids(
+        &self,
+        program_ids: Vec<ProgramId>,
+    ) -> Result<HashMap<ProgramId, EpgProgram>> {
+        self.db
+            .read(move |tx| {
+                let mut stmt = tx.prepare("SELECT data FROM programs WHERE program_id = ?1")?;
+                let mut programs = HashMap::new();
+                for program_id in program_ids.into_iter() {
+                    let program = stmt
+                        .query_row([program_id.value() as i64], |row| {
+                            parse_program(row.get_ref(0)?.as_str()?)
+                        })
+                        .optional()?;
+                    if let Some(program) = program {
+                        programs.insert(program_id, program);
+                    }
+                }
+                Ok(programs)
             })
             .await
     }

@@ -2684,11 +2684,8 @@ async fn test_update_schedules_by_epg_programs() {
     let config = config_for_test(temp_dir.path());
 
     let mut epg = MockEpg::new();
-    epg.expect_call().returning(move |_| {
-        Ok(Ok(Arc::new(indexmap! {
-            1.into() => program!((0, 1, 1), now, "1h"),
-        })))
-    });
+    epg.expect_call()
+        .returning(move |_| Ok(Ok(by_id(vec![program!((0, 1, 1), now, "1h")]))));
 
     let mut manager = recording_manager!(
         config,
@@ -2751,11 +2748,8 @@ async fn test_update_schedules_by_epg_programs_rescheduled() {
     let config = config_for_test(temp_dir.path());
 
     let mut epg = MockEpg::new();
-    epg.expect_call().returning(move |_| {
-        Ok(Ok(Arc::new(indexmap! {
-            1.into() => program!((0, 1, 1), now, "1h"),
-        })))
-    });
+    epg.expect_call()
+        .returning(move |_| Ok(Ok(by_id(vec![program!((0, 1, 1), now, "1h")]))));
 
     let mut manager = recording_manager!(
         config,
@@ -2801,10 +2795,10 @@ async fn test_update_schedules_by_epg_programs_back_to_queue() {
 
     let mut epg = MockEpg::new();
     epg.expect_call().returning(move |_| {
-        Ok(Ok(Arc::new(indexmap! {
-            1.into() => program!((0, 1, 1), future, "1h"),
-            2.into() => program!((0, 1, 2), past, "1h"),
-        })))
+        Ok(Ok(by_id(vec![
+            program!((0, 1, 1), future, "1h"),
+            program!((0, 1, 2), past, "1h"),
+        ])))
     });
 
     let mut manager = recording_manager!(
@@ -3582,12 +3576,19 @@ async fn append(path: &Path, data: &[u8]) {
     file.flush().await.unwrap();
 }
 
+fn by_id(programs: Vec<EpgProgram>) -> std::collections::HashMap<ProgramId, EpgProgram> {
+    programs
+        .into_iter()
+        .map(|program| (program.id, program))
+        .collect()
+}
+
 mockall::mock! {
     Epg {}
 
     #[async_trait]
-    impl Call<QueryPrograms> for Epg {
-        async fn call(&self, msg: QueryPrograms) -> actlet::Result<<QueryPrograms as Message>::Reply>;
+    impl Call<QueryProgramsByIds> for Epg {
+        async fn call(&self, msg: QueryProgramsByIds) -> actlet::Result<<QueryProgramsByIds as Message>::Reply>;
     }
 }
 
