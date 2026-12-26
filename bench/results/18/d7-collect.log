@@ -1,0 +1,171 @@
+== round 1 mmap 0 cache 1
+jobs measured: 4
+job ms: median 382.0 [260.6-422.2]
+RSS before MiB: median 98.6 [98.2-98.7]
+RSS peak MiB: median 98.7 [98.6-98.8]
+RSS increase MiB: median 0.1 [0.0-0.4]
+API max latency during job ms: median 35.1 [7.0-45.8]
+written MB: median 16.6 [1.3-20.3]
+segments written per save: [0, 0, 0, 0, 0]
+API latency around collect and save: p95 0.93 ms p99 5.87 ms
+API latency outside: p99 0.93 ms max 17.1 ms
+peak RSS of the process 98.7 MiB, cpu 6370 ms, non-200: 0, cgroup {'cgroup_current': 91361280, 'cgroup_peak': 275505152, 'oom_kills': 0}
+cache file clocks.json 3365
+cache file epg.sqlite3 86503424
+cache file schedules.json 23908122
+cache file services.json 15257
+restart: data_ready median 255 ms, idle PSS median 19.3 MiB, peak RSS median 40.4 MiB
+== round 1 mmap 0 cache 2
+jobs measured: 4
+job ms: median 390.2 [306.1-455.2]
+RSS before MiB: median 99.6 [98.9-99.7]
+RSS peak MiB: median 99.7 [99.5-99.8]
+RSS increase MiB: median 0.1 [0.0-0.6]
+API max latency during job ms: median 36.2 [25.1-41.7]
+written MB: median 16.6 [6.9-20.5]
+segments written per save: [0, 0, 0, 0, 0]
+API latency around collect and save: p95 0.89 ms p99 6.07 ms
+API latency outside: p99 0.96 ms max 37.9 ms
+peak RSS of the process 99.8 MiB, cpu 6290 ms, non-200: 0, cgroup {'cgroup_current': 91111424, 'cgroup_peak': 275963904, 'oom_kills': 0}
+cache file clocks.json 3365
+cache file epg.sqlite3 86536192
+cache file schedules.json 23908122
+cache file services.json 15257
+restart: data_ready median 272 ms, idle PSS median 19.7 MiB, peak RSS median 40.7 MiB
+== round 1 mmap 0 cache 4
+jobs measured: 4
+job ms: median 388.9 [305.4-404.2]
+RSS before MiB: median 101.0 [100.5-101.1]
+RSS peak MiB: median 101.1 [101.0-101.1]
+RSS increase MiB: median 0.0 [0.0-0.5]
+API max latency during job ms: median 33.7 [26.6-39.0]
+written MB: median 16.3 [7.1-17.1]
+segments written per save: [0, 0, 0, 0, 0]
+API latency around collect and save: p95 0.92 ms p99 6.63 ms
+API latency outside: p99 0.94 ms max 41.2 ms
+peak RSS of the process 101.1 MiB, cpu 6490 ms, non-200: 0, cgroup {'cgroup_current': 91250688, 'cgroup_peak': 277417984, 'oom_kills': 0}
+cache file clocks.json 3365
+cache file epg.sqlite3 86474752
+cache file schedules.json 23908122
+cache file services.json 15257
+restart: data_ready median 267 ms, idle PSS median 20.7 MiB, peak RSS median 41.9 MiB
+== round 1 mmap 0 cache 8
+jobs measured: 4
+job ms: median 401.6 [313.4-407.3]
+RSS before MiB: median 105.0 [104.3-105.1]
+RSS peak MiB: median 105.1 [104.8-105.1]
+RSS increase MiB: median 0.2 [0.0-0.5]
+API max latency during job ms: median 34.0 [27.6-38.6]
+written MB: median 16.5 [7.1-20.7]
+segments written per save: [0, 0, 0, 0, 0]
+API latency around collect and save: p95 0.86 ms p99 6.44 ms
+API latency outside: p99 0.92 ms max 24.0 ms
+peak RSS of the process 105.1 MiB, cpu 6350 ms, non-200: 0, cgroup {'cgroup_current': 91303936, 'cgroup_peak': 281587712, 'oom_kills': 0}
+cache file clocks.json 3365
+cache file epg.sqlite3 86450176
+cache file schedules.json 23908122
+cache file services.json 15257
+restart: data_ready median 267 ms, idle PSS median 22.7 MiB, peak RSS median 43.8 MiB
+== round 1 mmap 64 cache 2
+jobs measured: 4
+job ms: median 372.7 [308.4-381.1]
+RSS before MiB: median 220.5 [219.7-228.2]
+RSS peak MiB: median 228.4 [227.2-229.7]
+RSS increase MiB: median 7.5 [0.4-9.4]
+API max latency during job ms: median 35.3 [24.6-39.3]
+written MB: median 16.6 [6.6-16.7]
+segments written per save: [0, 0, 0, 0, 0]
+API latency around collect and save: p95 0.84 ms p99 5.83 ms
+API latency outside: p99 0.92 ms max 22.9 ms
+peak RSS of the process 229.8 MiB, cpu 6210 ms, non-200: 0, cgroup {'cgroup_current': 91336704, 'cgroup_peak': 276115456, 'oom_kills': 0}
+cache file clocks.json 3365
+cache file epg.sqlite3 86474752
+cache file schedules.json 23908122
+cache file services.json 15257
+restart: data_ready median 257 ms, idle PSS median 75.5 MiB, peak RSS median 112.3 MiB
+== round 2 mmap 0 cache 1
+jobs measured: 4
+job ms: median 397.5 [326.3-457.1]
+RSS before MiB: median 98.3 [97.8-98.4]
+RSS peak MiB: median 98.4 [98.3-98.6]
+RSS increase MiB: median 0.1 [0.0-0.4]
+API max latency during job ms: median 34.8 [11.6-43.2]
+written MB: median 16.1 [1.4-16.4]
+segments written per save: [0, 0, 0, 0, 0]
+API latency around collect and save: p95 1.11 ms p99 7.26 ms
+API latency outside: p99 1.18 ms max 20.5 ms
+peak RSS of the process 98.6 MiB, cpu 6720 ms, non-200: 0, cgroup {'cgroup_current': 91033600, 'cgroup_peak': 274362368, 'oom_kills': 0}
+cache file clocks.json 3365
+cache file epg.sqlite3 86458368
+cache file schedules.json 23908122
+cache file services.json 15257
+restart: data_ready median 276 ms, idle PSS median 19.3 MiB, peak RSS median 40.2 MiB
+== round 2 mmap 0 cache 2
+jobs measured: 4
+job ms: median 426.1 [356.8-477.0]
+RSS before MiB: median 99.8 [99.5-99.9]
+RSS peak MiB: median 99.9 [99.8-100.0]
+RSS increase MiB: median 0.1 [0.0-0.3]
+API max latency during job ms: median 34.4 [23.7-51.6]
+written MB: median 16.5 [8.6-20.6]
+segments written per save: [0, 0, 0, 0, 0]
+API latency around collect and save: p95 1.13 ms p99 7.65 ms
+API latency outside: p99 1.36 ms max 45.1 ms
+peak RSS of the process 99.9 MiB, cpu 6950 ms, non-200: 0, cgroup {'cgroup_current': 90513408, 'cgroup_peak': 275554304, 'oom_kills': 0}
+cache file clocks.json 3365
+cache file epg.sqlite3 86417408
+cache file schedules.json 23908122
+cache file services.json 15257
+restart: data_ready median 270 ms, idle PSS median 19.6 MiB, peak RSS median 40.7 MiB
+== round 2 mmap 0 cache 4
+jobs measured: 4
+job ms: median 408.4 [331.3-434.6]
+RSS before MiB: median 101.2 [100.7-101.3]
+RSS peak MiB: median 101.3 [101.2-101.4]
+RSS increase MiB: median 0.1 [0.0-0.4]
+API max latency during job ms: median 37.7 [33.1-49.6]
+written MB: median 16.3 [6.4-16.7]
+segments written per save: [0, 0, 0, 0, 0]
+API latency around collect and save: p95 1.06 ms p99 6.70 ms
+API latency outside: p99 1.06 ms max 36.7 ms
+peak RSS of the process 101.4 MiB, cpu 6700 ms, non-200: 0, cgroup {'cgroup_current': 91631616, 'cgroup_peak': 277655552, 'oom_kills': 0}
+cache file clocks.json 3365
+cache file epg.sqlite3 86548480
+cache file schedules.json 23908122
+cache file services.json 15257
+restart: data_ready median 282 ms, idle PSS median 20.6 MiB, peak RSS median 41.6 MiB
+== round 2 mmap 0 cache 8
+jobs measured: 4
+job ms: median 484.2 [375.4-539.2]
+RSS before MiB: median 104.7 [104.4-104.8]
+RSS peak MiB: median 104.7 [104.7-104.8]
+RSS increase MiB: median 0.0 [0.0-0.3]
+API max latency during job ms: median 37.5 [34.3-43.2]
+written MB: median 16.3 [5.8-16.5]
+segments written per save: [0, 0, 0, 0, 0]
+API latency around collect and save: p95 1.30 ms p99 8.71 ms
+API latency outside: p99 1.57 ms max 27.1 ms
+peak RSS of the process 104.8 MiB, cpu 7440 ms, non-200: 0, cgroup {'cgroup_current': 91217920, 'cgroup_peak': 280576000, 'oom_kills': 0}
+cache file clocks.json 3365
+cache file epg.sqlite3 86523904
+cache file schedules.json 23908122
+cache file services.json 15257
+restart: data_ready median 281 ms, idle PSS median 22.7 MiB, peak RSS median 44.0 MiB
+== round 2 mmap 64 cache 2
+jobs measured: 4
+job ms: median 542.7 [449.6-602.4]
+RSS before MiB: median 219.3 [218.7-220.3]
+RSS peak MiB: median 226.9 [226.0-230.4]
+RSS increase MiB: median 7.3 [6.4-11.7]
+API max latency during job ms: median 46.4 [41.0-60.1]
+written MB: median 16.2 [12.6-16.6]
+segments written per save: [0, 0, 0, 0, 0]
+API latency around collect and save: p95 1.79 ms p99 9.19 ms
+API latency outside: p99 2.18 ms max 42.2 ms
+peak RSS of the process 230.1 MiB, cpu 7610 ms, non-200: 0, cgroup {'cgroup_current': 91373568, 'cgroup_peak': 274829312, 'oom_kills': 0}
+cache file clocks.json 3365
+cache file epg.sqlite3 86482944
+cache file schedules.json 23908122
+cache file services.json 15257
+restart: data_ready median 294 ms, idle PSS median 75.7 MiB, peak RSS median 111.9 MiB
+finished
