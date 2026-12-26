@@ -493,3 +493,7 @@ rokuban は history を読んでいない。失敗した予約はすぐ history 
 
 このため、変更ログ、予約と record の revision（B3b）、SSE の履歴の再送（B3c）は作らない案とする。
 72 時間を超える停止と `DELETE /api/recording/history` の後は、取りこぼす。
+
+上の 2 つの修正は [rokuban#2746](https://github.com/fetburner/rokuban/pull/2746) と
+[mirakc#83](https://github.com/fetburner/mirakc/pull/83) で出した。rokuban は、予約を番組終了後の
+保持猶予で消すので、回収できるのはその前までである。
