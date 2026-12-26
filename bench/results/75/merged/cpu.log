@@ -1,0 +1,18 @@
+== cpu 1 a
+CPU ms per job: 300 [260.0, 290.0, 300.0, 310.0, 320.0], stored EPG 0.0 MB
+== cpu 1 c
+CPU ms per job: 220 [210.0, 210.0, 220.0, 220.0, 230.0], stored EPG 27.5 MB
+== cpu 1 d3
+CPU ms per job: 440 [400.0, 430.0, 440.0, 460.0, 470.0], stored EPG 86.5 MB
+== cpu 2 a
+CPU ms per job: 260 [250.0, 250.0, 260.0, 260.0, 280.0], stored EPG 0.0 MB
+== cpu 2 c
+CPU ms per job: 210 [200.0, 200.0, 210.0, 210.0, 210.0], stored EPG 27.5 MB
+== cpu 2 d3
+CPU ms per job: 460 [400.0, 430.0, 460.0, 470.0, 490.0], stored EPG 86.6 MB
+== cpu 3 a
+CPU ms per job: 270 [250.0, 260.0, 270.0, 270.0, 280.0], stored EPG 0.0 MB
+== cpu 3 c
+CPU ms per job: 280 [230.0, 230.0, 280.0, 290.0, 290.0], stored EPG 27.6 MB
+== cpu 3 d3
+CPU ms per job: 440 [420.0, 430.0, 440.0, 440.0, 510.0], stored EPG 86.4 MB
