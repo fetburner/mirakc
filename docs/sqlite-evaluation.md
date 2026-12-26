@@ -407,7 +407,7 @@ page cache を落としてから再起動した場合。単位は MiB と ms。
 
 [#18](https://github.com/fetburner/mirakc/issues/18) の追加構成のうち、D5、D6、D8、B2 は PoC を
 作らずに打ち切る。#18 は、利点が確認できない場合は理由を記録して打ち切ることを認めている。
-いずれも必要な場面が出てきたら見直す。B3 は打ち切らず、未評価の課題として残す。
+いずれも必要な場面が出てきたら見直す。B3 は利用側があるので別に評価した（後述）。
 
 ### D5: 検索用の列と詳細の分離、covering index
 
@@ -455,16 +455,41 @@ page cache を落としてから再起動した場合。単位は MiB と ms。
   進めるときに見直す。
 - 直近の予約だけをメモリに置く方式も試していない。予約の一覧の API と EPG の更新が全件を使う。
 
-### B3: 予約・record の変更ログ（打ち切らず、未評価）
+### B3: 予約・record の変更ログ（変更ログは作らない案。B3a は小さな修正で足りる）
 
-- 差分の取得を必要とする利用側はある。
-  [rokuban の watcher の設計](https://github.com/fetburner/rokuban/blob/main/docs/recording/watcher.md)
-  は、予定も record も残っていない録画失敗と、record の破損は、イベントの配信でしか拾えないと
-  している。再接続のときに再送されるのは `recording.record-saved` だけである。
-- 失敗した予約は `GET /api/recording/history` に最大 72 時間残る。rokuban のコードに、この API を
-  読む箇所は見つからなかった。record の破損の発生を後から返す API はない。
-- 全イベントの永続化や差分の同期ではなく、まず重大な録画失敗と record の破損の保持と取得
-  （B3a）の要件とコストを評価する。予約と record の revision（B3b）、SSE の履歴の再送（B3c）は
-  その後に考える。
-- DB の障害が原因のイベントは、同じ DB に書けるとは限らない。取りこぼす場合の契約も決める
-  必要がある。
+差分の取得を必要とする利用側はある。
+[rokuban の watcher の設計](https://github.com/fetburner/rokuban/blob/main/docs/recording/watcher.md)
+は、予定も record も残っていない録画失敗と、record の破損は、イベントの配信でしか拾えないと
+している。再接続のときに再送されるのは `recording.record-saved` だけである。そこで、重大な録画
+失敗と record の破損の保持と取得（B3a）の要件とコストを評価した。
+
+要件: 利用側が停止や切断をしていても、後から録画失敗（予約の番組と理由）と record の破損
+（record の ID と理由）を取得できる。
+
+今の mirakc で取得できる範囲:
+
+| 出来事 | 後から取得する方法 |
+|---|---|
+| record が残る失敗（I/O、pipeline の異常終了、プロセスの停止） | records API（有効な場合） |
+| record のない失敗（開始の失敗、期限切れ、番組の終了、EPG から番組が消えた） | `GET /api/recording/history`（番組の開始から 72 時間） |
+| EPG からサービスが消えて予約が消えた | なし（イベントだけ。history に入らない） |
+| record の破損 | なし（イベントだけ） |
+
+rokuban は history を読んでいない。失敗した予約はすぐ history に移るので、
+`GET /api/recording/schedules/{id}` は 404 になり、この API には `failed` の予約が出ない
+（upstream で history が加わってからの動作）。このため rokuban は、record のない失敗を、接続して
+いる間も記録できない（開始の失敗は `main` と `trial-sqlite` で実際に確かめた。ほかはコードを
+読んだ判断）。上の設計の「失敗した予定が残っていれば回収できる」経路も使われない。
+
+コスト:
+
+- rokuban: 突き合わせで history も読み、`recording.failed` の処理では 404 のときに history を
+  引く。突き合わせ 1 回につき GET が 1 つ増える。mirakc の変更は要らない。同じ番組が失敗の後に
+  成功した場合の扱いは、テストで確かめる必要がある。
+- mirakc: サービスが消えて予約を消すときにも history に入れる（コードの TODO）。新しい表や API は
+  要らない。
+- record の破損の履歴: 作らない案とする。新しい保存先と API が必要になる。保存の失敗が原因の
+  破損は、同じ DB に記録できるとは限らない。rokuban は品質の記録にだけ使っている。
+
+このため、変更ログ、予約と record の revision（B3b）、SSE の履歴の再送（B3c）は作らない案とする。
+72 時間を超える停止と `DELETE /api/recording/history` の後は、取りこぼす。
