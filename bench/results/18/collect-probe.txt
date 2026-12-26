@@ -1,0 +1,9 @@
+Store::load と EpgSchedule::collect_programs に時間のログを一時的に足して、update-schedules の
+job ごとに合計した（コードは含めない）。サービス 66 件。changed は EIT を切り替えた job。
+"cpu" はサーバーのプロセスの CPU 時間。
+
+changed: cpu 470 ms, load 111 ms (decode 70 ms, 23.9 MB), collect 18 ms, loads 66
+unchanged: cpu 410 ms, load 136 ms (decode 91 ms, 23.9 MB), collect 21 ms, loads 66
+changed: cpu 600 ms, load 152 ms (decode 100 ms, 23.9 MB), collect 26 ms, loads 66
+unchanged: cpu 430 ms, load 142 ms (decode 95 ms, 23.9 MB), collect 23 ms, loads 66
+changed: cpu 610 ms, load 155 ms (decode 101 ms, 23.9 MB), collect 25 ms, loads 66
