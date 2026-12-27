@@ -502,3 +502,19 @@ rokuban は history を読んでいない。失敗した予約はすぐ history 
 上の 2 つの修正は [rokuban#2746](https://github.com/fetburner/rokuban/pull/2746) と
 [mirakc#83](https://github.com/fetburner/mirakc/pull/83) で出した。rokuban は、予約を番組終了後の
 保持猶予で消すので、回収できるのはその前までである。
+
+## タイムシフトの番組情報（#84）
+
+[#84](https://github.com/fetburner/mirakc/issues/84) で、番組の情報をメモリから SQLite に移し、
+変わった行だけを保存する PoC を作った。現実的な規模（録画機 8 台、各約 220 番組）の結果:
+
+| 指標 | 現行の JSON | PoC（DB を共有） |
+|---|---|---|
+| 待機中の PSS | 30.4 MiB | 28.1 MiB |
+| 番組の一覧（p50） | 1.1 ms | 2.4 ms |
+| 1 日の書き込み（推定） | 5.8〜8.2 GB | 約 0.1 GB |
+
+事前に決めた数値の基準は満たし、強制終了と書き込みの失敗の試験も、現行と同じ結果だった。ただし
+コードは約 500 行増え、単純にはならない。主に書き込みを減らすために採用する案とする。JSON からの
+取り込みは作っていない。条件、全結果、判定、残っていることは
+[`bench/results/84/README.md`](../bench/results/84/README.md) にある。
