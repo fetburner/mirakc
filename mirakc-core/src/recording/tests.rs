@@ -184,7 +184,7 @@ async fn test_requests_fail_if_schedules_cannot_be_saved() {
         // Nothing has changed.
         let schedules = manager.call(QueryRecordingSchedules).await.unwrap();
         assert_eq!(schedules.len(), 2);
-        let history = manager.call(QueryRecordingHistory).await.unwrap();
+        let history = manager.call(QueryRecordingHistory).await.unwrap().unwrap();
         assert_eq!(history.len(), 1);
         assert_eq!(dump_database(&config), saved);
 
@@ -207,7 +207,7 @@ async fn test_requests_fail_if_schedules_cannot_be_saved() {
         assert_eq!(manager.schedules.len(), 2);
         assert!(manager.schedules.contains_key(&(0, 1, 2).into()));
         assert!(manager.schedules.contains_key(&(0, 1, 4).into()));
-        assert!(manager.history.is_empty());
+        assert!(manager.query_history(Jst::now()).await.unwrap().is_empty());
     }
 }
 
@@ -418,8 +418,10 @@ async fn test_schedules_and_history_are_restored_after_restart() {
         assert_eq!(restored.tags, schedule.tags);
         assert_eq!(restored.options.priority, schedule.options.priority);
     }
+    let restored_history = restored.query_history(now).await.unwrap();
+    let saved_history = manager.query_history(now).await.unwrap();
     assert_eq!(
-        restored.history.iter().map(|s| s.state).collect_vec(),
+        restored_history.iter().map(|s| s.state).collect_vec(),
         [
             RecordingScheduleState::Failed,
             RecordingScheduleState::Finished,
@@ -427,17 +429,14 @@ async fn test_schedules_and_history_are_restored_after_restart() {
     );
     // Only the order of the tags may differ.
     assert_eq!(
-        json(&restored.history[0])["failureReason"],
-        json(&manager.history[0])["failureReason"]
+        json(&restored_history[0])["failureReason"],
+        json(&saved_history[0])["failureReason"]
     );
 
-    // Expired history entries are removed from the database too.
+    // Expired history entries are not listed.
     let max_retain = Duration::try_hours(MAX_HISTORY_RETAIN_HOURS).unwrap();
-    assert!(restored.maintain_history(now + max_retain + Duration::try_hours(2).unwrap()));
-    restored.save().await.unwrap();
-    let mut restored = recording_manager!(config.clone());
-    restored.load_schedules().await;
-    assert!(restored.history.is_empty());
+    let later = now + max_retain + Duration::try_hours(2).unwrap();
+    assert!(restored.query_history(later).await.unwrap().is_empty());
     assert_eq!(restored.schedules.len(), 5);
 }
 
@@ -505,6 +504,30 @@ async fn test_only_changed_rows_are_written() {
 }
 
 #[test(tokio::test)]
+async fn test_history_is_listed_while_it_cannot_be_saved() {
+    let now = Jst::now();
+
+    let temp_dir = TempDir::new().unwrap();
+    let config = config_for_test(temp_dir.path());
+
+    let mut manager = recording_manager!(config.clone());
+    manager.load_schedules().await;
+    manager.history.push(recording_schedule!(
+        RecordingScheduleState::Finished,
+        program!((0, 1, 1), now, "1h"),
+        service!((0, 1), "sv", channel_gr!("ch", "ch")),
+        recording_options!("1.m2ts", 0)
+    ));
+    break_database(&config);
+    assert!(manager.save().await.is_err());
+    assert_eq!(manager.query_history(now).await.unwrap().len(), 1);
+
+    repair_database(&config);
+    manager.save().await.unwrap();
+    assert_eq!(manager.query_history(now).await.unwrap().len(), 1);
+}
+
+#[test(tokio::test)]
 async fn test_requests_fail_if_database_cannot_be_opened() {
     let now = Jst::now();
 
@@ -529,6 +552,9 @@ async fn test_requests_fail_if_database_cannot_be_opened() {
         assert_matches!(result, Ok(Err(Error::SaveFailed(_))));
         let schedules = manager.call(QueryRecordingSchedules).await.unwrap();
         assert!(schedules.is_empty());
+        // A history which cannot be read is not an empty history.
+        let result = manager.call(QueryRecordingHistory).await;
+        assert_matches!(result, Ok(Err(_)));
     }
 
     // It's left as it is.
@@ -589,7 +615,7 @@ async fn test_recover_interrupted_recordings() {
         assert_eq!(schedules[0].program.id, (0, 1, 3).into());
         assert_eq!(schedules[0].state, RecordingScheduleState::Rescheduling);
 
-        let history = manager.call(QueryRecordingHistory).await.unwrap();
+        let history = manager.call(QueryRecordingHistory).await.unwrap().unwrap();
         let state_of = |eid: u16| {
             let program_id = ProgramId::from((0, 1, eid));
             let schedule = history.iter().find(|s| s.program.id == program_id);
@@ -635,7 +661,7 @@ async fn test_recover_interrupted_recordings() {
     let mut manager = recording_manager!(config.clone());
     manager.load_schedules().await;
     assert_eq!(manager.schedules.len(), 1);
-    assert_eq!(manager.history.len(), 3);
+    assert_eq!(manager.query_history(Jst::now()).await.unwrap().len(), 3);
 }
 
 // A record is left as `recording` if it cannot be saved.
@@ -761,7 +787,7 @@ async fn test_events_are_sent_after_stopped_recording_is_saved() {
 
         let schedules = manager.call(QueryRecordingSchedules).await.unwrap();
         assert!(schedules.is_empty());
-        let history = manager.call(QueryRecordingHistory).await.unwrap();
+        let history = manager.call(QueryRecordingHistory).await.unwrap().unwrap();
         assert_eq!(history[0].state, RecordingScheduleState::Finished);
     }
 }
@@ -829,7 +855,7 @@ async fn test_manual_start_fails_if_record_cannot_be_saved() {
         }
         let schedules = manager.call(QueryRecordingSchedules).await.unwrap();
         assert!(schedules.is_empty());
-        let history = manager.call(QueryRecordingHistory).await.unwrap();
+        let history = manager.call(QueryRecordingHistory).await.unwrap().unwrap();
         assert!(history.is_empty());
         assert!(dump_database(&config).is_empty());
         // Nothing is left to be broken.
@@ -839,7 +865,7 @@ async fn test_manual_start_fails_if_record_cannot_be_saved() {
     let mut manager = recording_manager!(config.clone());
     manager.load_schedules().await;
     assert!(manager.schedules.is_empty());
-    assert!(manager.history.is_empty());
+    assert!(manager.query_history(Jst::now()).await.unwrap().is_empty());
 }
 
 #[test(tokio::test(start_paused = true))]
@@ -873,7 +899,7 @@ async fn test_io_error_fails_recording() {
         assert_eq!(events.recv().await.unwrap(), "record-saved failed");
         assert_eq!(events.recv().await.unwrap(), "stopped");
 
-        let history = manager.call(QueryRecordingHistory).await.unwrap();
+        let history = manager.call(QueryRecordingHistory).await.unwrap().unwrap();
         assert_matches!(
             history[0].failure_reason,
             Some(RecordingFailureReason::IoError { .. })
@@ -1750,7 +1776,7 @@ async fn test_maintain_schedules() {
     manager.emit_pending_events().await;
     assert!(!changed);
     assert_eq!(manager.schedules.len(), 1);
-    assert_eq!(manager.history.len(), 0);
+    assert_eq!(manager.query_history(Jst::now()).await.unwrap().len(), 0);
     manager.schedules.take_all();
 
     // won't be changed
@@ -1784,7 +1810,7 @@ async fn test_maintain_schedules() {
             assert_eq!(schedule.state, state);
             assert_matches!(schedule.failure_reason, None);
         });
-        assert_eq!(manager.history.len(), 0);
+        assert_eq!(manager.query_history(Jst::now()).await.unwrap().len(), 0);
     }
 
     // RecordingFailureReason::ProgramEnded
@@ -1824,8 +1850,8 @@ async fn test_maintain_schedules() {
         assert!(changed);
         if state == RecordingScheduleState::Waiting {
             assert_eq!(manager.schedules.len(), 0);
-            assert_eq!(manager.history.len(), 1);
-            assert_matches!(manager.history.first(), Some(schedule) => {
+            assert_eq!(manager.query_history(Jst::now()).await.unwrap().len(), 1);
+            assert_matches!(manager.query_history(Jst::now()).await.unwrap().first(), Some(schedule) => {
                 assert_matches!(schedule.state, RecordingScheduleState::Failed);
                 assert_matches!(schedule.failure_reason, Some(RecordingFailureReason::StartRecordingFailed { .. }));
             });
@@ -1835,7 +1861,7 @@ async fn test_maintain_schedules() {
                 assert_matches!(schedule.state, RecordingScheduleState::Rescheduling);
                 assert_matches!(schedule.failure_reason, Some(RecordingFailureReason::ProgramEnded));
             });
-            assert_eq!(manager.history.len(), 0);
+            assert_eq!(manager.query_history(Jst::now()).await.unwrap().len(), 0);
         }
     }
 
@@ -1869,8 +1895,8 @@ async fn test_maintain_schedules() {
         manager.emit_pending_events().await;
         assert!(changed);
         assert_eq!(manager.schedules.len(), 0);
-        assert_eq!(manager.history.len(), 1);
-        assert_matches!(manager.history.first(), Some(schedule) => {
+        assert_eq!(manager.query_history(Jst::now()).await.unwrap().len(), 1);
+        assert_matches!(manager.query_history(Jst::now()).await.unwrap().first(), Some(schedule) => {
             assert_matches!(schedule.state, RecordingScheduleState::Failed);
             assert_matches!(schedule.failure_reason, Some(RecordingFailureReason::ScheduleExpired));
         });
@@ -1878,7 +1904,7 @@ async fn test_maintain_schedules() {
 }
 
 #[test(tokio::test)]
-async fn test_maintain_history() {
+async fn test_history_expiry() {
     let now = Jst::now();
 
     let temp_dir = TempDir::new().unwrap();
@@ -1887,22 +1913,36 @@ async fn test_maintain_history() {
     let max_delay = Duration::try_hours(MAX_HISTORY_RETAIN_HOURS).unwrap();
 
     let mut manager = recording_manager!(config.clone());
-    let schedule = recording_schedule!(
-        RecordingScheduleState::Finished,
-        program!((0, 1, 1), now, "1h"),
-        service!((0, 1), "sv", channel_gr!("ch", "ch")),
-        recording_options!("1.m2ts", 0)
+    let schedule = |start_at| {
+        recording_schedule!(
+            RecordingScheduleState::Finished,
+            program!((0, 1, 1), start_at, "1h"),
+            service!((0, 1), "sv", channel_gr!("ch", "ch")),
+            recording_options!("1.m2ts", 0)
+        )
+    };
+    let count = |config: &Config| dump_database(config).len();
+
+    // Listed before and after it's saved, until it expires.
+    manager.history.push(schedule(now));
+    assert_eq!(manager.query_history(now).await.unwrap().len(), 1);
+    manager.save().await.unwrap();
+    assert_eq!(manager.query_history(now).await.unwrap().len(), 1);
+    assert!(
+        manager
+            .query_history(now + max_delay)
+            .await
+            .unwrap()
+            .is_empty()
     );
-    manager.history.push(schedule);
-    assert!(!manager.history.is_empty());
 
-    let changed = manager.maintain_history(now);
-    assert!(!changed);
-    assert!(!manager.history.is_empty());
-
-    let changed = manager.maintain_history(now + max_delay);
-    assert!(changed);
-    assert!(manager.history.is_empty());
+    // An expired entry is removed when another one is added.
+    manager
+        .history
+        .push(schedule(now - max_delay - Duration::try_hours(1).unwrap()));
+    assert_eq!(manager.query_history(now).await.unwrap().len(), 1);
+    manager.save().await.unwrap();
+    assert_eq!(count(&config), 1);
 }
 
 #[test(tokio::test)]
@@ -2478,7 +2518,7 @@ async fn test_handle_recording_stopped() {
     assert!(!manager.recorders.contains_key(&(0, 1, 1).into()));
     // The schedule has been moved from `schedules` to `history`.
     assert_matches!(manager.schedules.get(&(0, 1, 1).into()), None);
-    assert_matches!(manager.history.first(), Some(schedule) => {
+    assert_matches!(manager.query_history(Jst::now()).await.unwrap().first(), Some(schedule) => {
         assert_matches!(schedule.state, RecordingScheduleState::Finished);
     });
 }
@@ -2573,7 +2613,7 @@ async fn test_handle_recording_stopped_pipeline_error() {
     assert!(!manager.recorders.contains_key(&(0, 1, 1).into()));
     // The schedule has been moved from `schedules` to `history`.
     assert_matches!(manager.schedules.get(&(0, 1, 1).into()), None);
-    assert_matches!(manager.history.first(), Some(schedule) => {
+    assert_matches!(manager.query_history(Jst::now()).await.unwrap().first(), Some(schedule) => {
         assert_matches!(schedule.state, RecordingScheduleState::Failed);
     });
 }

@@ -13,11 +13,13 @@ use std::ops::Deref;
 use std::path::PathBuf;
 
 use chrono::DateTime;
+use chrono::Duration;
 use chrono_jst::Jst;
 use rusqlite::OptionalExtension;
 use rusqlite::Transaction;
 use rusqlite::params;
 
+use super::MAX_HISTORY_RETAIN_HOURS;
 use super::Record;
 use super::RecordId;
 use super::RecordingSchedule;
@@ -86,66 +88,64 @@ impl Schedules {
     }
 }
 
-/// Done schedules, oldest first.
+/// The changes to the history which have not been saved.  The history itself is in the database
+/// only.
 #[derive(Default)]
 pub(super) struct History {
-    entries: Vec<RecordingSchedule>,
     changes: Vec<HistoryChange>,
 }
 
 enum HistoryChange {
     Add(Box<RecordingSchedule>),
-    /// Removes the entries of programs which started at this time or before.
-    Expire(DateTime<Jst>),
     Clear,
-}
-
-impl Deref for History {
-    type Target = [RecordingSchedule];
-
-    fn deref(&self) -> &Self::Target {
-        &self.entries
-    }
 }
 
 impl History {
     pub fn push(&mut self, schedule: RecordingSchedule) {
-        self.changes
-            .push(HistoryChange::Add(Box::new(schedule.clone())));
-        self.entries.push(schedule);
+        debug_assert!(matches!(
+            schedule.state,
+            RecordingScheduleState::Finished | RecordingScheduleState::Failed
+        ));
+        self.changes.push(HistoryChange::Add(Box::new(schedule)));
     }
 
-    /// Cancels the last [`History::push`], which has not been saved.
-    pub fn discard_last(&mut self) {
-        let change = self.changes.pop();
-        debug_assert!(matches!(change, Some(HistoryChange::Add(_))));
-        self.entries.pop();
-    }
-
-    /// Returns `true` if any entry has been removed.
-    pub fn expire(&mut self, until: DateTime<Jst>) -> bool {
-        let len = self.entries.len();
-        self.entries
-            .retain(|schedule| schedule.program.start_at.unwrap() > until);
-        let expired = self.entries.len() != len;
-        if expired {
-            self.changes.push(HistoryChange::Expire(until));
+    /// Cancels the last [`History::push`] if it's of the program and has not been saved.
+    pub fn discard_last(&mut self, program_id: ProgramId) {
+        if let Some(HistoryChange::Add(schedule)) = self.changes.last() {
+            if schedule.program.id == program_id {
+                self.changes.pop();
+            }
         }
-        expired
     }
 
-    /// Removes all the entries.  Use [`History::restore`] if the removal cannot be saved.
-    pub fn take(&mut self) -> Vec<RecordingSchedule> {
+    /// Removes all the entries.  Use [`History::cancel_clear`] if the removal cannot be saved.
+    pub fn clear(&mut self) {
         self.changes.push(HistoryChange::Clear);
-        std::mem::take(&mut self.entries)
     }
 
-    /// Cancels [`History::take`], which must be the last change.
-    pub fn restore(&mut self, entries: Vec<RecordingSchedule>) {
+    pub fn cancel_clear(&mut self) {
         let change = self.changes.pop();
         debug_assert!(matches!(change, Some(HistoryChange::Clear)));
-        self.entries = entries;
     }
+
+    /// Applies the changes which have not been saved to the entries read from the database.
+    pub fn apply(&self, entries: &mut Vec<RecordingSchedule>, until: DateTime<Jst>) {
+        for change in self.changes.iter() {
+            match change {
+                HistoryChange::Add(schedule) => {
+                    if schedule.program.start_at.unwrap() > until {
+                        entries.push(schedule.as_ref().clone());
+                    }
+                }
+                HistoryChange::Clear => entries.clear(),
+            }
+        }
+    }
+}
+
+/// Entries of programs which started at this time or before are expired.
+pub(super) fn history_expiry(now: DateTime<Jst>) -> DateTime<Jst> {
+    now - Duration::try_hours(MAX_HISTORY_RETAIN_HOURS).unwrap()
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -174,27 +174,19 @@ pub(super) struct Store {
 }
 
 impl Store {
-    /// Fills `schedules` and `history` with the saved ones.
+    /// Fills `schedules` with the saved ones.
     pub async fn load(
         &mut self,
         config: &Config,
         schedules: &mut Schedules,
-        history: &mut History,
     ) -> Result<(), StoreError> {
         let db = match self.database(config)? {
             Some(db) => db,
             None => return Ok(()),
         };
 
-        let result = db
-            .read(|tx| {
-                Ok((
-                    select(tx, "SELECT data FROM schedules")?,
-                    select(tx, "SELECT data FROM history ORDER BY id")?,
-                ))
-            })
-            .await;
-        let (saved_schedules, saved_history) = match result {
+        let result = db.read(|tx| select(tx, "SELECT data FROM schedules")).await;
+        let saved_schedules = match result {
             Ok(saved) => saved,
             Err(err) => {
                 self.state = State::Unavailable;
@@ -205,8 +197,31 @@ impl Store {
         for schedule in parse(saved_schedules) {
             schedules.insert_saved(schedule);
         }
-        history.entries.extend(parse(saved_history));
         Ok(())
+    }
+
+    /// The saved entries of the history which have not expired, oldest first.
+    pub async fn history(
+        &mut self,
+        config: &Config,
+        until: DateTime<Jst>,
+    ) -> Result<Vec<RecordingSchedule>, StoreError> {
+        let db = match self.database(config)? {
+            Some(db) => db,
+            None => return Ok(vec![]),
+        };
+        let until = until.timestamp_millis();
+        let data = db
+            .read(move |tx| {
+                let mut stmt =
+                    tx.prepare("SELECT data FROM history WHERE start_at > ?1 ORDER BY id")?;
+                let data = stmt
+                    .query_map([until], |row| row.get(0))?
+                    .collect::<rusqlite::Result<Vec<String>>>()?;
+                Ok(data)
+            })
+            .await?;
+        Ok(parse(data).collect())
     }
 
     /// Writes the pending changes and `records` in one transaction.  Returns the number of rows
@@ -245,7 +260,6 @@ impl Store {
             .map(|change| {
                 Ok(match change {
                     HistoryChange::Add(schedule) => HistoryOp::Add(Row::new(schedule)?),
-                    HistoryChange::Expire(until) => HistoryOp::Expire(until.timestamp_millis()),
                     HistoryChange::Clear => HistoryOp::Clear,
                 })
             })
@@ -256,9 +270,10 @@ impl Store {
             .map(|record| RecordRow::new(record))
             .collect::<Result<Vec<_>, serde_json::Error>>()?;
 
+        let history_until = history_expiry(Jst::now()).timestamp_millis();
         let rows = db
             .write(move |tx| {
-                let rows = write(tx, &upserted, &deleted, &history_changes)?;
+                let rows = write(tx, &upserted, &deleted, &history_changes, history_until)?;
                 Ok(rows + write_records(tx, &records)?)
             })
             .await?;
@@ -539,7 +554,6 @@ fn write_records(tx: &Transaction<'_>, records: &[RecordRow]) -> rusqlite::Resul
 
 enum HistoryOp {
     Add(Row),
-    Expire(i64),
     Clear,
 }
 
@@ -553,6 +567,7 @@ fn write(
     upserted: &[Row],
     deleted: &[i64],
     history: &[HistoryOp],
+    history_until: i64,
 ) -> rusqlite::Result<usize> {
     let mut rows = 0;
 
@@ -588,11 +603,15 @@ fn write(
                      VALUES (?1, ?2, ?3, ?4)",
                 )?
                 .execute(params![row.program_id, row.state, row.start_at, row.data])?,
-            HistoryOp::Expire(until) => tx
-                .prepare("DELETE FROM history WHERE start_at <= ?1")?
-                .execute([until])?,
             HistoryOp::Clear => tx.execute("DELETE FROM history", [])?,
         };
+    }
+
+    // Expired entries are not listed.  They are removed when another one is added.
+    if history.iter().any(|op| matches!(op, HistoryOp::Add(_))) {
+        rows += tx
+            .prepare("DELETE FROM history WHERE start_at <= ?1")?
+            .execute([history_until])?;
     }
 
     Ok(rows)

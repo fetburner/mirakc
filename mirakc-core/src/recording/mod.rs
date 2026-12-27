@@ -72,6 +72,7 @@ use sha256::Sha256Calculator;
 use store::History;
 use store::Schedules;
 use store::Store;
+use store::history_expiry;
 pub use store::make_database_path;
 
 const EXIT_RETRY: i32 = 222;
@@ -160,16 +161,9 @@ impl<T, E, O> RecordingManager<T, E, O> {
 
 impl<T, E, O> RecordingManager<T, E, O> {
     async fn load_schedules(&mut self) {
-        let result = self
-            .store
-            .load(&self.config, &mut self.schedules, &mut self.history)
-            .await;
+        let result = self.store.load(&self.config, &mut self.schedules).await;
         match result {
-            Ok(_) => tracing::info!(
-                schedules.len = self.schedules.len(),
-                history.len = self.history.len(),
-                "Loaded schedules",
-            ),
+            Ok(_) => tracing::info!(schedules.len = self.schedules.len(), "Loaded schedules",),
             Err(err) => tracing::error!(%err, "Failed to load schedules"),
         }
     }
@@ -1168,7 +1162,7 @@ impl<T, E, O> RecordingManager<T, E, O> {
 // query recording history
 
 #[derive(Message)]
-#[reply(Vec<RecordingSchedule>)]
+#[reply(Result<Vec<RecordingSchedule>, Error>)]
 pub struct QueryRecordingHistory;
 
 #[async_trait]
@@ -1190,15 +1184,22 @@ where
         &mut self,
         _msg: QueryRecordingHistory,
         _ctx: &mut Context<Self>,
-    ) -> <QueryRecordingSchedules as Message>::Reply {
+    ) -> <QueryRecordingHistory as Message>::Reply {
         tracing::debug!(msg.name = "QueryRecordingHistory");
-        self.query_history()
+        self.query_history(Jst::now()).await
     }
 }
 
 impl<T, E, O> RecordingManager<T, E, O> {
-    fn query_history(&self) -> Vec<RecordingSchedule> {
-        self.history.to_vec()
+    async fn query_history(&mut self, now: DateTime<Jst>) -> Result<Vec<RecordingSchedule>, Error> {
+        let until = history_expiry(now);
+        let mut entries = self
+            .store
+            .history(&self.config, until)
+            .await
+            .map_err(std::io::Error::other)?;
+        self.history.apply(&mut entries, until);
+        Ok(entries)
     }
 }
 
@@ -1229,9 +1230,9 @@ where
         ctx: &mut Context<Self>,
     ) -> <DeleteRecordingHistory as Message>::Reply {
         tracing::debug!(msg.name = "DeleteRecordingHistory");
-        let history = self.history.take();
+        self.history.clear();
         if let Err(err) = self.save().await {
-            self.history.restore(history);
+            self.history.cancel_clear();
             self.commit_or_retry(ctx).await;
             return Err(err);
         }
@@ -1376,9 +1377,7 @@ impl<T, E, O> RecordingManager<T, E, O> {
 
         if self.schedules.remove(&program_id).is_none() {
             // It has failed to start.
-            if self.history.last().map(|s| s.program.id) == Some(program_id) {
-                self.history.discard_last();
-            }
+            self.history.discard_last(program_id);
         }
 
         let mut record_id = None;
@@ -1522,10 +1521,6 @@ where
                 .await;
         }
 
-        if self.maintain_history(now) {
-            changed = true;
-        }
-
         self.set_timer(ctx);
         if changed || !self.pending_events.is_empty() {
             self.commit_or_retry(ctx).await;
@@ -1615,18 +1610,6 @@ impl<T, E, O> RecordingManager<T, E, O> {
             }
         }
         program_ids
-    }
-
-    fn maintain_history(&mut self, now: DateTime<Jst>) -> bool {
-        let max_delay = Duration::try_hours(MAX_HISTORY_RETAIN_HOURS).unwrap();
-
-        debug_assert!(self.history.iter().all(|schedule| matches!(
-            schedule.state,
-            RecordingScheduleState::Finished | RecordingScheduleState::Failed
-        )));
-
-        // No SSE event is sent.
-        self.history.expire(now - max_delay)
     }
 }
 

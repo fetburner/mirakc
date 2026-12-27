@@ -34,7 +34,7 @@ impl Call<QueryRecordingHistory> for RecordingManagerStub {
         &self,
         _msg: QueryRecordingHistory,
     ) -> actlet::Result<<QueryRecordingHistory as Message>::Reply> {
-        Ok(vec![])
+        Ok(Ok(vec![]))
     }
 }
 
