@@ -1,0 +1,7 @@
+{"reference": "same", "records": 3, "points": 8}
+{"storage": "sqlite3", "kill": "random", "trials": 10, "old": 1, "new": 9}
+{"storage": "sqlite3", "kill": "write", "trials": 10, "old": 10, "new": 0}
+{"storage": "sqlite3", "kill": "fsync", "trials": 10, "old": 0, "new": 10}
+{"storage": "sqlite3", "fail": "write", "error": "ENOSPC", "errors": 3, "api_differences": 0}
+{"storage": "sqlite3", "fail": "write", "error": "EIO", "errors": 3, "api_differences": 0}
+{"storage": "sqlite3", "fail": "fsync", "error": "EIO", "errors": 3, "api_differences": 0}
