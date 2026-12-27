@@ -262,6 +262,25 @@ impl Store {
         Ok(parse(data).collect())
     }
 
+    /// The services which have saved schedules.
+    pub async fn service_ids(&mut self, config: &Config) -> Result<Vec<ServiceId>, StoreError> {
+        let db = match self.database(config)? {
+            Some(db) => db,
+            None => return Ok(vec![]),
+        };
+        let keys = db
+            .read(|tx| {
+                tx.prepare("SELECT DISTINCT program_id / 100000 * 100000 FROM schedules")?
+                    .query_map([], |row| row.get::<_, i64>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .await?;
+        Ok(keys
+            .into_iter()
+            .map(|key| ServiceId::from(ProgramId::from(key as u64)))
+            .collect())
+    }
+
     /// A saved schedule.
     pub async fn schedule(
         &mut self,

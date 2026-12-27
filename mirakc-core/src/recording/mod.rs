@@ -400,10 +400,15 @@ impl<T, E, O> RecordingManager<T, E, O> {
         }
     }
 
-    fn rebuild_queue(&mut self) {
+    // Without the database, the map is the only copy.
+    fn evict_schedules(&mut self) {
         if make_database_path(&self.config).is_some() {
             self.schedules.evict(Jst::now());
         }
+    }
+
+    fn rebuild_queue(&mut self) {
+        self.evict_schedules();
         self.queue.clear();
         let schedules = self
             .schedules
@@ -2861,18 +2866,48 @@ impl<T, E, O> RecordingManager<T, E, O> {
         services: &IndexMap<ServiceId, epg::EpgService>,
     ) -> bool {
         let mut changed = false;
-        let mut removed = vec![];
         self.listed_services.extend(services.keys().copied());
-        let _ = self.fetch(Selection::All).await;
-        for program_id in self.schedules.keys().copied().collect_vec() {
-            let schedule = &self.schedules[&program_id];
-            if schedule.is_recording() {
-                continue;
+        // The schedules of one service are read at a time, not to hold all of them in memory.
+        let mut service_ids: HashSet<ServiceId> = self
+            .schedules
+            .keys()
+            .map(|&program_id| ServiceId::from(program_id))
+            .collect();
+        match self.store.service_ids(&self.config).await {
+            Ok(saved) => service_ids.extend(saved),
+            Err(err) => tracing::error!(%err, "Failed to read the schedules"),
+        }
+        for service_id in service_ids {
+            let _ = self.fetch(Selection::Service(service_id)).await;
+            if self.update_schedules_of_service(service_id, services.get(&service_id)) {
+                changed = true;
+                // The saved ones can be dropped.  The caller retries if this fails.
+                let _ = self.commit().await;
             }
-            let service_id = ServiceId::from(program_id);
-            match services.get(&service_id) {
+            self.evict_schedules();
+        }
+        changed
+    }
+
+    fn update_schedules_of_service(
+        &mut self,
+        service_id: ServiceId,
+        service: Option<&epg::EpgService>,
+    ) -> bool {
+        let mut changed = false;
+        let mut removed = vec![];
+        let program_ids = self
+            .schedules
+            .iter()
+            .filter(|&(&program_id, schedule)| {
+                ServiceId::from(program_id) == service_id && !schedule.is_recording()
+            })
+            .map(|(&program_id, _)| program_id)
+            .collect_vec();
+        for program_id in program_ids {
+            match service {
                 Some(service) => {
-                    if schedule.service != *service {
+                    if self.schedules[&program_id].service != *service {
                         self.schedules.get_mut(&program_id).unwrap().service = service.clone();
                         changed = true;
                     }
