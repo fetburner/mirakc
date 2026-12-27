@@ -1,0 +1,500 @@
+{
+ "json": {
+  "areas": {
+   "other": {
+    "branches": 1020,
+    "cognitive": 670,
+    "functions": 696,
+    "over15": 10,
+    "max": 42
+   },
+   "total": {
+    "branches": 1731,
+    "cognitive": 1227,
+    "functions": 1109,
+    "over15": 16,
+    "max": 42
+   },
+   "epg": {
+    "branches": 165,
+    "cognitive": 118,
+    "functions": 145,
+    "over15": 0,
+    "max": 15
+   },
+   "recording": {
+    "branches": 396,
+    "cognitive": 332,
+    "functions": 189,
+    "over15": 6,
+    "max": 23
+   },
+   "timeshift": {
+    "branches": 150,
+    "cognitive": 107,
+    "functions": 79,
+    "over15": 0,
+    "max": 14
+   }
+  },
+  "calls": {
+   "save_schedules": 7,
+   "save": 0,
+   "commit": 2,
+   "commit_or_retry": 16,
+   "fetch": 0,
+   "evict_schedules": 0,
+   "rebuild_queue": 9,
+   "set_timer": 9,
+   "update_timer": 0
+  }
+ },
+ "sqlite": {
+  "areas": {
+   "other": {
+    "branches": 1026,
+    "cognitive": 664,
+    "functions": 700,
+    "over15": 9,
+    "max": 42
+   },
+   "total": {
+    "branches": 2189,
+    "cognitive": 1424,
+    "functions": 1348,
+    "over15": 15,
+    "max": 42
+   },
+   "epg": {
+    "branches": 327,
+    "cognitive": 234,
+    "functions": 221,
+    "over15": 2,
+    "max": 17
+   },
+   "recording": {
+    "branches": 481,
+    "cognitive": 330,
+    "functions": 231,
+    "over15": 4,
+    "max": 22
+   },
+   "import": {
+    "branches": 44,
+    "cognitive": 41,
+    "functions": 13,
+    "over15": 0,
+    "max": 15
+   },
+   "sqlite": {
+    "branches": 69,
+    "cognitive": 21,
+    "functions": 40,
+    "over15": 0,
+    "max": 5
+   },
+   "timeshift": {
+    "branches": 242,
+    "cognitive": 134,
+    "functions": 143,
+    "over15": 0,
+    "max": 14
+   }
+  },
+  "calls": {
+   "save_schedules": 0,
+   "save": 8,
+   "commit": 2,
+   "commit_or_retry": 16,
+   "fetch": 0,
+   "evict_schedules": 0,
+   "rebuild_queue": 9,
+   "set_timer": 9,
+   "update_timer": 0
+  }
+ },
+ "h1": {
+  "areas": {
+   "other": {
+    "branches": 1027,
+    "cognitive": 664,
+    "functions": 700,
+    "over15": 9,
+    "max": 42
+   },
+   "total": {
+    "branches": 2197,
+    "cognitive": 1431,
+    "functions": 1349,
+    "over15": 15,
+    "max": 42
+   },
+   "epg": {
+    "branches": 327,
+    "cognitive": 234,
+    "functions": 221,
+    "over15": 2,
+    "max": 17
+   },
+   "recording": {
+    "branches": 488,
+    "cognitive": 337,
+    "functions": 232,
+    "over15": 4,
+    "max": 22
+   },
+   "import": {
+    "branches": 44,
+    "cognitive": 41,
+    "functions": 13,
+    "over15": 0,
+    "max": 15
+   },
+   "sqlite": {
+    "branches": 69,
+    "cognitive": 21,
+    "functions": 40,
+    "over15": 0,
+    "max": 5
+   },
+   "timeshift": {
+    "branches": 242,
+    "cognitive": 134,
+    "functions": 143,
+    "over15": 0,
+    "max": 14
+   }
+  },
+  "calls": {
+   "save_schedules": 0,
+   "save": 8,
+   "commit": 2,
+   "commit_or_retry": 16,
+   "fetch": 0,
+   "evict_schedules": 0,
+   "rebuild_queue": 9,
+   "set_timer": 9,
+   "update_timer": 0
+  }
+ },
+ "queue-base": {
+  "areas": {
+   "other": {
+    "branches": 1026,
+    "cognitive": 664,
+    "functions": 700,
+    "over15": 9,
+    "max": 42
+   },
+   "total": {
+    "branches": 2097,
+    "cognitive": 1397,
+    "functions": 1284,
+    "over15": 15,
+    "max": 42
+   },
+   "epg": {
+    "branches": 327,
+    "cognitive": 234,
+    "functions": 221,
+    "over15": 2,
+    "max": 17
+   },
+   "recording": {
+    "branches": 481,
+    "cognitive": 330,
+    "functions": 231,
+    "over15": 4,
+    "max": 22
+   },
+   "import": {
+    "branches": 44,
+    "cognitive": 41,
+    "functions": 13,
+    "over15": 0,
+    "max": 15
+   },
+   "sqlite": {
+    "branches": 69,
+    "cognitive": 21,
+    "functions": 40,
+    "over15": 0,
+    "max": 5
+   },
+   "timeshift": {
+    "branches": 150,
+    "cognitive": 107,
+    "functions": 79,
+    "over15": 0,
+    "max": 14
+   }
+  },
+  "calls": {
+   "save_schedules": 0,
+   "save": 8,
+   "commit": 2,
+   "commit_or_retry": 16,
+   "fetch": 0,
+   "evict_schedules": 0,
+   "rebuild_queue": 9,
+   "set_timer": 9,
+   "update_timer": 0
+  }
+ },
+ "queue": {
+  "areas": {
+   "other": {
+    "branches": 1026,
+    "cognitive": 664,
+    "functions": 700,
+    "over15": 9,
+    "max": 42
+   },
+   "total": {
+    "branches": 2114,
+    "cognitive": 1407,
+    "functions": 1300,
+    "over15": 15,
+    "max": 42
+   },
+   "epg": {
+    "branches": 327,
+    "cognitive": 234,
+    "functions": 221,
+    "over15": 2,
+    "max": 17
+   },
+   "recording": {
+    "branches": 498,
+    "cognitive": 340,
+    "functions": 247,
+    "over15": 4,
+    "max": 22
+   },
+   "import": {
+    "branches": 44,
+    "cognitive": 41,
+    "functions": 13,
+    "over15": 0,
+    "max": 15
+   },
+   "sqlite": {
+    "branches": 69,
+    "cognitive": 21,
+    "functions": 40,
+    "over15": 0,
+    "max": 5
+   },
+   "timeshift": {
+    "branches": 150,
+    "cognitive": 107,
+    "functions": 79,
+    "over15": 0,
+    "max": 14
+   }
+  },
+  "calls": {
+   "save_schedules": 0,
+   "save": 8,
+   "commit": 2,
+   "commit_or_retry": 16,
+   "fetch": 0,
+   "evict_schedules": 0,
+   "rebuild_queue": 0,
+   "set_timer": 1,
+   "update_timer": 9
+  }
+ },
+ "schedules": {
+  "areas": {
+   "other": {
+    "branches": 1028,
+    "cognitive": 664,
+    "functions": 702,
+    "over15": 9,
+    "max": 42
+   },
+   "total": {
+    "branches": 2228,
+    "cognitive": 1439,
+    "functions": 1370,
+    "over15": 15,
+    "max": 42
+   },
+   "epg": {
+    "branches": 327,
+    "cognitive": 234,
+    "functions": 221,
+    "over15": 2,
+    "max": 17
+   },
+   "recording": {
+    "branches": 518,
+    "cognitive": 345,
+    "functions": 251,
+    "over15": 4,
+    "max": 22
+   },
+   "import": {
+    "branches": 44,
+    "cognitive": 41,
+    "functions": 13,
+    "over15": 0,
+    "max": 15
+   },
+   "sqlite": {
+    "branches": 69,
+    "cognitive": 21,
+    "functions": 40,
+    "over15": 0,
+    "max": 5
+   },
+   "timeshift": {
+    "branches": 242,
+    "cognitive": 134,
+    "functions": 143,
+    "over15": 0,
+    "max": 14
+   }
+  },
+  "calls": {
+   "save_schedules": 0,
+   "save": 8,
+   "commit": 3,
+   "commit_or_retry": 16,
+   "fetch": 9,
+   "evict_schedules": 2,
+   "rebuild_queue": 10,
+   "set_timer": 9,
+   "update_timer": 0
+  }
+ },
+ "epg-json": {
+  "areas": {
+   "other": {
+    "branches": 1026,
+    "cognitive": 664,
+    "functions": 700,
+    "over15": 9,
+    "max": 42
+   },
+   "total": {
+    "branches": 2057,
+    "cognitive": 1397,
+    "functions": 1288,
+    "over15": 17,
+    "max": 42
+   },
+   "epg": {
+    "branches": 290,
+    "cognitive": 234,
+    "functions": 225,
+    "over15": 4,
+    "max": 17
+   },
+   "recording": {
+    "branches": 482,
+    "cognitive": 331,
+    "functions": 232,
+    "over15": 4,
+    "max": 22
+   },
+   "import": {
+    "branches": 44,
+    "cognitive": 41,
+    "functions": 13,
+    "over15": 0,
+    "max": 15
+   },
+   "sqlite": {
+    "branches": 65,
+    "cognitive": 20,
+    "functions": 39,
+    "over15": 0,
+    "max": 5
+   },
+   "timeshift": {
+    "branches": 150,
+    "cognitive": 107,
+    "functions": 79,
+    "over15": 0,
+    "max": 14
+   }
+  },
+  "calls": {
+   "save_schedules": 0,
+   "save": 8,
+   "commit": 2,
+   "commit_or_retry": 16,
+   "fetch": 0,
+   "evict_schedules": 0,
+   "rebuild_queue": 9,
+   "set_timer": 9,
+   "update_timer": 0
+  }
+ },
+ "epg-sqlite": {
+  "areas": {
+   "other": {
+    "branches": 1026,
+    "cognitive": 664,
+    "functions": 700,
+    "over15": 9,
+    "max": 42
+   },
+   "total": {
+    "branches": 2081,
+    "cognitive": 1385,
+    "functions": 1279,
+    "over15": 15,
+    "max": 42
+   },
+   "epg": {
+    "branches": 314,
+    "cognitive": 222,
+    "functions": 216,
+    "over15": 2,
+    "max": 17
+   },
+   "recording": {
+    "branches": 482,
+    "cognitive": 331,
+    "functions": 232,
+    "over15": 4,
+    "max": 22
+   },
+   "import": {
+    "branches": 44,
+    "cognitive": 41,
+    "functions": 13,
+    "over15": 0,
+    "max": 15
+   },
+   "sqlite": {
+    "branches": 65,
+    "cognitive": 20,
+    "functions": 39,
+    "over15": 0,
+    "max": 5
+   },
+   "timeshift": {
+    "branches": 150,
+    "cognitive": 107,
+    "functions": 79,
+    "over15": 0,
+    "max": 14
+   }
+  },
+  "calls": {
+   "save_schedules": 0,
+   "save": 8,
+   "commit": 2,
+   "commit_or_retry": 16,
+   "fetch": 0,
+   "evict_schedules": 0,
+   "rebuild_queue": 9,
+   "set_timer": 9,
+   "update_timer": 0
+  }
+ }
+}
