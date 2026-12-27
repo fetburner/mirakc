@@ -530,8 +530,8 @@ rokuban は history を読んでいない。失敗した予約はすぐ history 
 
 | 対象 | 測った量 | 案 |
 |---|---|---|
-| [#86](https://github.com/fetburner/mirakc/issues/86) 予約の番組詳細 | 削減は多くても 1,000 件で約 5 MiB | 今は作らない |
-| [#87](https://github.com/fetburner/mirakc/issues/87) 録画履歴 | 100 件で約 1 MiB（推定） | 今は作らない |
+| [#86](https://github.com/fetburner/mirakc/issues/86) 予約の番組詳細 | 詳細を落とすと 1,000 件で約 5 MiB 減（上限ではない） | 単独では保留。#89・#90 との組み合わせは未検証 |
+| [#87](https://github.com/fetburner/mirakc/issues/87) 録画履歴 | 100 件で約 1 MiB（予約と同じと仮定した推定） | 検証を続ける |
 | [#88](https://github.com/fetburner/mirakc/issues/88) チャンク位置 | 8 台 × 1 TB で約 1.5 MiB | 打ち切る |
 
 条件と結果は [`bench/results/86/README.md`](../bench/results/86/README.md) と
