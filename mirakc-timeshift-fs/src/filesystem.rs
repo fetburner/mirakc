@@ -290,17 +290,25 @@ impl TimeshiftFilesystem {
     }
 
     fn update_cache(&self, ino: Ino) {
-        let config = self
+        let (name, config) = self
             .config
             .timeshift
             .recorders
-            .values()
-            .nth(ino.recorder_index())
+            .get_index(ino.recorder_index())
             .unwrap();
 
-        let data_mtime = std::fs::metadata(&config.data_file)
-            .ok()
-            .and_then(|metadata| metadata.modified().ok());
+        let modified = |path: &std::path::Path| {
+            std::fs::metadata(path)
+                .ok()
+                .and_then(|metadata| metadata.modified().ok())
+        };
+        let mut data_mtime = modified(&config.data_file);
+        if is_database(config) {
+            // Commits are appended to the WAL file without changing the database file.
+            let mut wal = config.data_file.clone().into_os_string();
+            wal.push("-wal");
+            data_mtime = data_mtime.max(modified(wal.as_ref()));
+        }
 
         let cache_mtime = {
             let caches = self.caches.read().unwrap();
@@ -317,7 +325,7 @@ impl TimeshiftFilesystem {
         };
 
         tracing::debug!(%ino, "Load timeshift data");
-        let cache = Self::load_data(config).map(|data| Cache {
+        let cache = Self::load_data(name, config).map(|data| Cache {
             mtime,
             records: data.records,
         });
@@ -335,10 +343,16 @@ impl TimeshiftFilesystem {
         }
     }
 
-    fn load_data(config: &TimeshiftRecorderConfig) -> Result<TimeshiftRecorderData, Error> {
-        let file = File::open(&config.data_file)?;
-        let reader = BufReader::new(file);
-        let data: TimeshiftRecorderData = serde_json::from_reader(reader)?;
+    fn load_data(
+        name: &str,
+        config: &TimeshiftRecorderConfig,
+    ) -> Result<TimeshiftRecorderData, Error> {
+        let data: TimeshiftRecorderData = if is_database(config) {
+            mirakc_core::timeshift::read_database(&config.data_file, name)?
+        } else {
+            let file = File::open(&config.data_file)?;
+            serde_json::from_reader(BufReader::new(file))?
+        };
         if data.service.id == config.service_id
             && data.chunk_size == config.chunk_size
             && data.max_chunks == config.max_chunks()
@@ -823,6 +837,13 @@ fn calc_read_ranges(
 
 fn system_time_from_unix_time(unix_time: i64) -> std::time::SystemTime {
     std::time::UNIX_EPOCH + std::time::Duration::from_secs(unix_time as u64)
+}
+
+fn is_database(config: &TimeshiftRecorderConfig) -> bool {
+    config
+        .data_file
+        .extension()
+        .is_some_and(|ext| ext == "sqlite3")
 }
 
 #[cfg(test)]

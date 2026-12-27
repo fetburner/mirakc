@@ -1,0 +1,1 @@
+{"label": "t2-shared-real-200chunks", "recorders": 8, "records": 220, "chunks_per_record": 30, "data_file_bytes": 4190208, "idle_pss_mib": 28.4, "records_p50_ms": 2.4, "records_max_ms": 3.5, "peak_rss_mib": 32.5, "cpu_ms_per_chunk": 0.84, "write_bytes_per_chunk": 7411}

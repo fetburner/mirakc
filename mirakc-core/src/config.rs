@@ -1212,9 +1212,11 @@ impl TimeshiftRecorderConfig {
         // We may support a binary format in the future if there is a crate that works well with
         // our data formats.
         validate!(
-            self.data_file.extension().is_some() && self.data_file.extension().unwrap() == "json",
+            self.data_file
+                .extension()
+                .is_some_and(|ext| ext == "json" || ext == "sqlite3"),
             "config.timeshift.recorders[{name}]: \
-             `data-file` must be a JSON file"
+             `data-file` must be a JSON file or a SQLite file"
         );
         validate!(
             self.chunk_size > 0,
