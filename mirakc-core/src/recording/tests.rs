@@ -2488,10 +2488,21 @@ async fn test_update_schedules_by_epg_services() {
     assert_eq!(manager.schedules.len(), 1);
     assert!(manager.schedules.contains_key(&(0, 1, 1).into()));
     assert!(!manager.schedules.contains_key(&(0, 2, 1).into()));
+    // It can be found in the history after the event.
+    assert_eq!(manager.history.len(), 1);
+    assert_matches!(manager.history.first(), Some(schedule) => {
+        assert_eq!(schedule.program.id, (0, 2, 1).into());
+        assert_matches!(schedule.state, RecordingScheduleState::Failed);
+        assert_matches!(
+            schedule.failure_reason,
+            Some(RecordingFailureReason::RemovedFromEpg)
+        );
+    });
 
     let changed = manager.update_schedules_by_epg_services(&services).await;
     manager.emit_pending_events().await;
     assert!(!changed);
+    assert_eq!(manager.history.len(), 1);
 }
 
 // The EPG has no service yet when it starts without the cache, and the first scan may fail for
