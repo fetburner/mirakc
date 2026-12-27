@@ -38,7 +38,6 @@ pub struct TimeshiftRecorder<T> {
     service: EpgService,
     // The `end` property of the last record equals to the last item in `points`
     // while recording.
-    // With `store`, only the records which have not been saved and the last one.
     records: IndexMap<TimeshiftRecordId, TimeshiftRecord>,
     store: Option<TimeshiftStore>,
     // Each item in `points` corresponds to the start point of a chunk.
@@ -211,13 +210,9 @@ impl<T> TimeshiftRecorder<T> {
         if let Some(service) = loaded.service {
             self.service = service;
         }
-        self.records = loaded
-            .last_record
-            .into_iter()
-            .map(|record| (record.id, record))
-            .collect();
+        self.records = loaded.records;
         self.points = loaded.points;
-        let len = store.len(&self.records);
+        let len = self.records.len();
         self.store = Some(store);
         Ok(len)
     }
@@ -231,7 +226,7 @@ impl<T> TimeshiftRecorder<T> {
                     &self.service,
                     chunk_size,
                     max_chunks,
-                    &mut self.records,
+                    &self.records,
                     &self.points,
                 )
                 .await;
@@ -317,56 +312,23 @@ impl<T> TimeshiftRecorder<T> {
             start_time: self.start_time(),
             end_time: self.end_time(),
             duration: self.duration(),
-            num_records: self.num_records(),
+            num_records: self.records.len(),
             pipeline,
             recording: self.recording,
             current_record_id: self.current_record_id,
         }
     }
 
-    fn num_records(&self) -> usize {
-        match self.store {
-            Some(ref store) => store.len(&self.records),
-            None => self.records.len(),
-        }
-    }
-
     fn start_time(&self) -> Option<DateTime<Jst>> {
-        let stored = self.store.as_ref().and_then(|store| store.first_start());
-        stored.or_else(|| {
-            self.records
-                .first()
-                .map(|(_, record)| record.start.timestamp)
-        })
+        self.records
+            .first()
+            .map(|(_, record)| record.start.timestamp)
     }
 
     fn end_time(&self) -> Option<DateTime<Jst>> {
-        let stored = self.store.as_ref().and_then(|store| store.last_start());
         self.records
             .last()
             .map(|(_, record)| record.start.timestamp)
-            .or(stored)
-    }
-
-    async fn all_records(&self) -> Result<Vec<TimeshiftRecordModel>, Error> {
-        let mut records = match self.store {
-            Some(ref store) => store.records().await?,
-            None => IndexMap::new(),
-        };
-        records.extend(self.records.iter().map(|(id, r)| (*id, r.clone())));
-        Ok(records
-            .values()
-            .map(|r| r.get_model(self.config()))
-            .collect())
-    }
-
-    // The one in memory is newer than the one in the database.
-    async fn find_record(&self, id: TimeshiftRecordId) -> Result<Option<TimeshiftRecord>, Error> {
-        match (self.records.get(&id), &self.store) {
-            (Some(record), _) => Ok(Some(record.clone())),
-            (None, Some(store)) => store.record(id).await,
-            (None, None) => Ok(None),
-        }
     }
 
     fn duration(&self) -> Duration {
@@ -383,7 +345,7 @@ where
     T: Call<StartStreaming>,
     T: TriggerFactory<StopStreaming>,
 {
-    async fn create_live_stream_source(
+    fn create_live_stream_source(
         &self,
         record_id: Option<TimeshiftRecordId>,
     ) -> Result<TimeshiftLiveStreamSource, Error> {
@@ -393,23 +355,20 @@ where
         let name = self.name.clone();
         let file = self.config().ts_file.clone();
         let point = if let Some(id) = record_id {
-            let record = self.find_record(id).await?.ok_or(Error::ProgramNotFound)?;
-            record.start
+            let record = self.records.get(&id).ok_or(Error::ProgramNotFound)?;
+            record.start.clone()
         } else {
             self.points[0].clone()
         };
         Ok(TimeshiftLiveStreamSource { name, file, point })
     }
 
-    async fn create_record_stream_source(
+    fn create_record_stream_source(
         &self,
         record_id: TimeshiftRecordId,
         range: &Option<ContentRange>,
     ) -> Result<TimeshiftRecordStreamSource, Error> {
-        let record = self
-            .find_record(record_id)
-            .await?
-            .ok_or(Error::ProgramNotFound)?;
+        let record = self.records.get(&record_id).ok_or(Error::ProgramNotFound)?;
         record.create_record_stream_source(self.name.clone(), self.config(), range)
     }
 
@@ -587,7 +546,12 @@ where
         _msg: QueryTimeshiftRecords,
         _ctx: &mut Context<Self>,
     ) -> <QueryTimeshiftRecords as Message>::Reply {
-        self.all_records().await
+        let records = self
+            .records
+            .values()
+            .map(|record| record.get_model(self.config()))
+            .collect();
+        Ok(records)
     }
 }
 
@@ -603,8 +567,8 @@ where
         msg: QueryTimeshiftRecord,
         _ctx: &mut Context<Self>,
     ) -> <QueryTimeshiftRecord as Message>::Reply {
-        self.find_record(msg.record_id)
-            .await?
+        self.records
+            .get(&msg.record_id)
             .map(|record| record.get_model(self.config()))
             .ok_or(Error::RecordNotFound)
     }
@@ -622,7 +586,7 @@ where
         msg: CreateTimeshiftLiveStreamSource,
         _ctx: &mut Context<Self>,
     ) -> <CreateTimeshiftLiveStreamSource as Message>::Reply {
-        self.create_live_stream_source(msg.record_id).await
+        self.create_live_stream_source(msg.record_id)
     }
 }
 
@@ -639,7 +603,6 @@ where
         _ctx: &mut Context<Self>,
     ) -> <CreateTimeshiftRecordStreamSource as Message>::Reply {
         self.create_record_stream_source(msg.record_id, &msg.range)
-            .await
     }
 }
 
@@ -932,9 +895,6 @@ impl<T> TimeshiftRecorder<T> {
         self.invalidate_first_chunk();
         self.purge_expired_records();
         self.crop_record_to_be_overwritten();
-        if let Some(ref mut store) = self.store {
-            store.expire(self.points[0].clone());
-        }
     }
 
     fn invalidate_first_chunk(&mut self) {
@@ -959,6 +919,9 @@ impl<T> TimeshiftRecorder<T> {
             .unwrap_or(self.records.len());
         for (_, record) in self.records.drain(0..n) {
             // remove first n records
+            if let Some(ref mut store) = self.store {
+                store.purge(record.id);
+            }
             tracing::info!(recorder.name = self.name, %record.id, %record.program.id, "Record purged");
         }
     }
@@ -1326,7 +1289,7 @@ mod tests {
                                 .await;
                         }
                     }
-                    assert_same(&json, &db).await;
+                    assert_same(&json, &db);
                     if k < *length {
                         step += 1;
                     }
@@ -1343,8 +1306,8 @@ mod tests {
             };
             json.handle_chunk(point.clone()).await;
             db.handle_chunk(point).await;
-            assert_same(&json, &db).await;
-            assert!(db.records.len() <= 1, "round {round}");
+            assert_same(&json, &db);
+            assert_eq!(db.records.len(), json.records.len(), "round {round}");
             // What timeshift-fs reads.
             let data = super::super::read_database(&db.config().data_file, "test").unwrap();
             assert_eq!(data.records.len(), json.records.len());
@@ -1358,25 +1321,95 @@ mod tests {
             db = recorder!(db_config.clone());
             json.load_data();
             db.load_data();
-            assert_same(&json, &db).await;
+            assert_same(&json, &db);
             step += 1;
         }
-        assert!(json.num_records() > 1);
-        assert!(json.num_records() < 3 * lengths.len());
+        assert!(json.records.len() > 1);
+        assert!(json.records.len() < 3 * lengths.len());
     }
 
-    async fn assert_same<T>(json: &TimeshiftRecorder<T>, db: &TimeshiftRecorder<T>) {
+    // What expired while the database couldn't be written is removed once it can.
+    #[test(tokio::test)]
+    async fn test_timeshift_recorder_sqlite_store_after_failures() {
+        let temp_dir = TempDir::new().unwrap();
+        let json_config = create_small_config(temp_dir.path(), "data-file.json");
+        let db_config = create_small_config(temp_dir.path(), "data-file.sqlite3");
+
+        let mut json = recorder!(json_config.clone());
+        let mut db = recorder!(db_config.clone());
+        json.load_data();
+        db.load_data();
+
+        let chunk_size = json.config().chunk_size as u64;
+        let file_size = json.config().max_file_size();
+        let base = jst!("2021-01-01T00:00:00+09:00");
+        let at = |step: i64| TimeshiftPoint {
+            timestamp: base + Duration::try_seconds(step * 10).unwrap(),
+            pos: (step as u64 * chunk_size) % file_size,
+        };
+        let execute = |sql: &str| {
+            rusqlite::Connection::open(&db_config.timeshift.recorders["test"].data_file)
+                .unwrap()
+                .execute_batch(sql)
+                .unwrap()
+        };
+
+        for step in 0..40 {
+            if step == 12 {
+                execute(
+                    "CREATE TRIGGER broken BEFORE INSERT ON points
+                     BEGIN SELECT RAISE(ABORT, 'broken'); END",
+                );
+            }
+            if step == 30 {
+                execute("DROP TRIGGER broken");
+            }
+            for recorder in [&mut json, &mut db] {
+                recorder.handle_chunk(at(step)).await;
+                let program_id = ProgramId::new(0.into(), 1.into(), (step as u16 + 1).into());
+                let event = || EitEvent {
+                    event_id: (step as u16 + 1).into(),
+                    start_time: Some(base.timestamp_millis()),
+                    duration: Some(60_000),
+                    scrambled: false,
+                    descriptors: vec![],
+                };
+                recorder
+                    .handle_event_start(program_id, event(), at(step))
+                    .await;
+                recorder
+                    .handle_event_end(program_id, event(), at(step + 1))
+                    .await;
+            }
+        }
+        json.handle_chunk(at(40)).await;
+        db.handle_chunk(at(40)).await;
+        assert_same(&json, &db);
+
+        let mut json = recorder!(json_config.clone());
+        let mut db = recorder!(db_config.clone());
+        json.load_data();
+        db.load_data();
+        assert_same(&json, &db);
+        assert!(json.records.len() < 12);
+    }
+
+    fn assert_same<T>(json: &TimeshiftRecorder<T>, db: &TimeshiftRecorder<T>) {
         let summary = |records: Vec<TimeshiftRecordModel>| {
             records
                 .into_iter()
                 .map(|r| (r.id, r.program.id, r.start_time, r.end_time, r.size))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(
-            summary(json.all_records().await.unwrap()),
-            summary(db.all_records().await.unwrap())
-        );
-        assert_eq!(json.num_records(), db.num_records());
+        let models = |recorder: &TimeshiftRecorder<T>| {
+            recorder
+                .records
+                .values()
+                .map(|record| record.get_model(recorder.config()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(summary(models(json)), summary(models(db)));
+        assert_eq!(json.records.len(), db.records.len());
         assert_eq!(json.start_time(), db.start_time());
         assert_eq!(json.end_time(), db.end_time());
     }
