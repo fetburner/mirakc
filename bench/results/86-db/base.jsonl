@@ -1,0 +1,9 @@
+{"loaded": 95, "schedules": 95, "history": 5, "round": 0, "idle_pss_mib": 26.97, "list_p50_ms": 0.6, "list_bytes": 128450, "peak_rss_mib": 40.08}
+{"loaded": 950, "schedules": 950, "history": 50, "round": 0, "idle_pss_mib": 38.1, "list_p50_ms": 5.0, "list_bytes": 1270876, "peak_rss_mib": 52.51}
+{"loaded": 9500, "schedules": 9500, "history": 500, "round": 0, "idle_pss_mib": 102.25, "list_p50_ms": 65.0, "list_bytes": 12955027, "peak_rss_mib": 155.29}
+{"loaded": 95, "schedules": 95, "history": 5, "round": 0, "idle_pss_mib": 27.19, "list_p50_ms": 0.6, "list_bytes": 128450, "peak_rss_mib": 40.06}
+{"loaded": 950, "schedules": 950, "history": 50, "round": 0, "idle_pss_mib": 38.45, "list_p50_ms": 4.7, "list_bytes": 1270876, "peak_rss_mib": 52.43}
+{"loaded": 9500, "schedules": 9500, "history": 500, "round": 0, "idle_pss_mib": 102.08, "list_p50_ms": 56.8, "list_bytes": 12955027, "peak_rss_mib": 140.59}
+{"loaded": 95, "schedules": 95, "history": 5, "round": 0, "idle_pss_mib": 27.36, "list_p50_ms": 0.6, "list_bytes": 128450, "peak_rss_mib": 40.19}
+{"loaded": 950, "schedules": 950, "history": 50, "round": 0, "idle_pss_mib": 37.99, "list_p50_ms": 6.7, "list_bytes": 1270876, "peak_rss_mib": 52.14}
+{"loaded": 9500, "schedules": 9500, "history": 500, "round": 0, "idle_pss_mib": 101.6, "list_p50_ms": 64.6, "list_bytes": 12955027, "peak_rss_mib": 138.57}
