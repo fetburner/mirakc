@@ -292,6 +292,12 @@ impl TunerUserInfo {
         matches!(self, Self::OnairProgramTracker(_))
     }
 
+    // Web clients may read slowly, e.g. a viewer on a poor network.  They must not keep the
+    // others on the same tuner from receiving the stream.
+    fn is_web(&self) -> bool {
+        matches!(self, Self::Web { .. })
+    }
+
     fn max_stuck_time(&self) -> std::time::Duration {
         match self {
             Self::Web { .. } => std::time::Duration::from_secs(1),
@@ -364,6 +370,10 @@ impl TunerUser {
 
     pub fn max_stuck_time(&self) -> std::time::Duration {
         self.info.max_stuck_time()
+    }
+
+    pub fn is_web(&self) -> bool {
+        self.info.is_web()
     }
 
     pub fn get_mirakurun_model(&self) -> MirakurunTunerUser {
