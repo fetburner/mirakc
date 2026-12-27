@@ -1,0 +1,12 @@
+{"label": "h1", "round": 0, "history": 0, "body_bytes": 2, "idle_pss_mib": 27.69, "list_p50_ms": 0.35, "list_max_ms": 1.18, "list_cpu_ms": 0.0, "peak_rss_mib": 40.77}
+{"label": "h1", "round": 0, "history": 30, "body_bytes": 52506, "idle_pss_mib": 27.55, "list_p50_ms": 1.03, "list_max_ms": 2.08, "list_cpu_ms": 0.33, "peak_rss_mib": 40.66}
+{"label": "h1", "round": 0, "history": 300, "body_bytes": 512813, "idle_pss_mib": 29.38, "list_p50_ms": 4.15, "list_max_ms": 6.34, "list_cpu_ms": 3.33, "peak_rss_mib": 43.11}
+{"label": "h1", "round": 0, "history": 3000, "body_bytes": 5130492, "idle_pss_mib": 40.88, "list_p50_ms": 34.67, "list_max_ms": 53.53, "list_cpu_ms": 36.33, "peak_rss_mib": 75.83}
+{"label": "h1", "round": 0, "history": 0, "body_bytes": 2, "idle_pss_mib": 27.6, "list_p50_ms": 0.37, "list_max_ms": 1.21, "list_cpu_ms": 0.0, "peak_rss_mib": 40.8}
+{"label": "h1", "round": 0, "history": 30, "body_bytes": 52506, "idle_pss_mib": 27.81, "list_p50_ms": 1.03, "list_max_ms": 1.83, "list_cpu_ms": 0.67, "peak_rss_mib": 40.73}
+{"label": "h1", "round": 0, "history": 300, "body_bytes": 512813, "idle_pss_mib": 29.21, "list_p50_ms": 4.04, "list_max_ms": 5.94, "list_cpu_ms": 3.33, "peak_rss_mib": 42.91}
+{"label": "h1", "round": 0, "history": 3000, "body_bytes": 5130492, "idle_pss_mib": 40.72, "list_p50_ms": 30.84, "list_max_ms": 50.3, "list_cpu_ms": 30.67, "peak_rss_mib": 67.89}
+{"label": "h1", "round": 0, "history": 0, "body_bytes": 2, "idle_pss_mib": 27.62, "list_p50_ms": 0.37, "list_max_ms": 1.23, "list_cpu_ms": 0.33, "peak_rss_mib": 40.77}
+{"label": "h1", "round": 0, "history": 30, "body_bytes": 52506, "idle_pss_mib": 27.91, "list_p50_ms": 0.88, "list_max_ms": 1.54, "list_cpu_ms": 0.67, "peak_rss_mib": 40.97}
+{"label": "h1", "round": 0, "history": 300, "body_bytes": 512813, "idle_pss_mib": 29.52, "list_p50_ms": 2.92, "list_max_ms": 5.53, "list_cpu_ms": 3.0, "peak_rss_mib": 42.96}
+{"label": "h1", "round": 0, "history": 3000, "body_bytes": 5130492, "idle_pss_mib": 41.11, "list_p50_ms": 28.92, "list_max_ms": 38.45, "list_cpu_ms": 28.0, "peak_rss_mib": 75.98}
