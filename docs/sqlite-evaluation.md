@@ -502,3 +502,15 @@ rokuban は history を読んでいない。失敗した予約はすぐ history 
 上の 2 つの修正は [rokuban#2746](https://github.com/fetburner/rokuban/pull/2746) と
 [mirakc#83](https://github.com/fetburner/mirakc/pull/83) で出した。rokuban は、予約を番組終了後の
 保持猶予で消すので、回収できるのはその前までである。
+
+## 常駐するデータの追加の検証（#86、#87、#88）
+
+| 対象 | 測った量 | 案 |
+|---|---|---|
+| [#86](https://github.com/fetburner/mirakc/issues/86) 予約の番組詳細 | 削減は多くても 1,000 件で約 5 MiB | 今は作らない |
+| [#87](https://github.com/fetburner/mirakc/issues/87) 録画履歴 | 100 件で約 1 MiB（推定） | 今は作らない |
+| [#88](https://github.com/fetburner/mirakc/issues/88) チャンク位置 | 8 台 × 1 TB で約 1.5 MiB | 打ち切る |
+
+条件と結果は [`bench/results/86/README.md`](../bench/results/86/README.md) と
+[`bench/results/88/README.md`](../bench/results/88/README.md) にある。
+
