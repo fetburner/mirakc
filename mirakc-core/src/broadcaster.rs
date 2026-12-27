@@ -38,6 +38,7 @@ struct Subscriber {
     sender: Option<mpsc::Sender<Bytes>>,
     // Start dropping chunks if the stuck time exceeds this value.
     max_stuck_time: Duration,
+    web: bool,
     stuck_start_time: Option<Instant>,
     // NOT the total number of dropped bytes.
     // Used for suppressing noisy logs and reporting the number of bytes dropped
@@ -46,11 +47,17 @@ struct Subscriber {
 }
 
 impl Subscriber {
-    fn new(id: SubscriberId, sender: mpsc::Sender<Bytes>, max_stuck_time: Duration) -> Self {
+    fn new(
+        id: SubscriberId,
+        sender: mpsc::Sender<Bytes>,
+        max_stuck_time: Duration,
+        web: bool,
+    ) -> Self {
         Subscriber {
             id,
             sender: Some(sender),
             max_stuck_time,
+            web,
             stuck_start_time: None,
             dropped_bytes: None,
         }
@@ -109,11 +116,16 @@ impl Broadcaster {
         self.stream_bound = false;
     }
 
-    fn subscribe(&mut self, id: SubscriberId, max_stuck_time: Duration) -> BroadcasterStream {
+    fn subscribe(
+        &mut self,
+        id: SubscriberId,
+        max_stuck_time: Duration,
+        web: bool,
+    ) -> BroadcasterStream {
         assert!(self.stream_bound);
         let (sender, receiver) = mpsc::channel(Self::MAX_CHUNKS);
         self.subscribers
-            .push(Subscriber::new(id, sender, max_stuck_time));
+            .push(Subscriber::new(id, sender, max_stuck_time, web));
         BroadcasterStream::new(receiver)
     }
 
@@ -172,19 +184,26 @@ impl Broadcaster {
         self.last_received = Instant::now();
     }
 
-    fn min_capacity(&mut self) -> usize {
+    /// The number of chunks which can be fed now.
+    ///
+    /// The broadcaster waits for internal users such as recorders.  Web clients are waited for
+    /// only while there is no internal user, and then only for the fastest one, so that a slow
+    /// client loses chunks by itself instead of stopping the stream of the others.
+    fn available_capacity(&mut self) -> usize {
         let now = Instant::now();
-        self.subscribers
-            .iter_mut()
-            .filter(|subscriber| subscriber.sender.is_some())
-            .filter_map(|subscriber| {
-                let cap = subscriber.sender.as_ref().unwrap().capacity();
-                if self.rebuild_mode {
-                    // In the timeshift rebuild mode, the broadcaster stops
-                    // feeding chunks while a subscriber's queue is getting
-                    // stuck.
-                    return Some(cap);
-                }
+        let mut internal = None;
+        let mut web = None;
+        for subscriber in self.subscribers.iter_mut() {
+            let Some(ref sender) = subscriber.sender else {
+                continue;
+            };
+            let cap = sender.capacity();
+            let cap = if self.rebuild_mode {
+                // In the timeshift rebuild mode, the broadcaster stops
+                // feeding chunks while a subscriber's queue is getting
+                // stuck.
+                Some(cap)
+            } else {
                 match (cap, subscriber.stuck_start_time) {
                     (0, Some(time)) => {
                         if now - time < subscriber.max_stuck_time {
@@ -202,9 +221,17 @@ impl Broadcaster {
                         Some(cap)
                     }
                 }
-            })
-            .min()
-            .unwrap_or(Self::MAX_CHUNKS)
+            };
+            let Some(cap) = cap else {
+                continue;
+            };
+            if subscriber.web && !self.rebuild_mode {
+                web = Some(web.map_or(cap, |other: usize| other.max(cap)));
+            } else {
+                internal = Some(internal.map_or(cap, |other: usize| other.min(cap)));
+            }
+        }
+        internal.or(web).unwrap_or(Self::MAX_CHUNKS)
     }
 
     fn is_inactive(&self) -> bool {
@@ -250,6 +277,7 @@ where
 pub struct Subscribe {
     pub id: SubscriberId,
     pub max_stuck_time: Duration,
+    pub web: bool,
 }
 
 #[async_trait]
@@ -260,7 +288,7 @@ impl Handler<Subscribe> for Broadcaster {
         _ctx: &mut Context<Self>,
     ) -> <Subscribe as Message>::Reply {
         tracing::debug!(broadcaster.id = %self.id, msg.name = "Subscribe", %msg.id, ?msg.max_stuck_time);
-        self.subscribe(msg.id, msg.max_stuck_time)
+        self.subscribe(msg.id, msg.max_stuck_time, msg.web)
     }
 }
 
@@ -305,17 +333,17 @@ impl Handler<Broadcast> for Broadcaster {
 
 #[derive(Message)]
 #[reply(usize)]
-pub struct MinCapacity;
+pub struct Capacity;
 
 #[async_trait]
-impl Handler<MinCapacity> for Broadcaster {
+impl Handler<Capacity> for Broadcaster {
     async fn handle(
         &mut self,
-        _msg: MinCapacity,
+        _msg: Capacity,
         _ctx: &mut Context<Self>,
-    ) -> <MinCapacity as Message>::Reply {
-        tracing::trace!(broadcaster.id = %self.id, msg.name = "MinCapacity");
-        self.min_capacity()
+    ) -> <Capacity as Message>::Reply {
+        tracing::trace!(broadcaster.id = %self.id, msg.name = "Capacity");
+        self.available_capacity()
     }
 }
 
@@ -350,7 +378,7 @@ where
     R: AsyncRead + Send + Unpin + 'static,
     B: Send + Sync + 'static,
     B: Call<Broadcast>,
-    B: Call<MinCapacity>,
+    B: Call<Capacity>,
     B: Emit<StreamEnded>,
 {
     fn new(reader: R, id: BroadcasterId, time_limit: Duration, broadcaster: B) -> Self {
@@ -395,7 +423,7 @@ where
     async fn check_capacity(&mut self) -> Option<usize> {
         let mut waiting = false;
         loop {
-            match self.broadcaster.call(MinCapacity).await {
+            match self.broadcaster.call(Capacity).await {
                 Ok(0) => {
                     // At least one buffer for a subscriber is full.
                     if !waiting {
@@ -411,7 +439,7 @@ where
                     if cap > Broadcaster::MAX_CHUNKS / 8 {
                         return Some(cap);
                     } else {
-                        // Wait
+                        tokio::time::sleep(*SLEEP_MS).await;
                     }
                 }
                 Err(err) => {
@@ -531,9 +559,9 @@ mod tests {
     use tokio_stream::StreamExt;
 
     #[test(tokio::test)]
-    async fn test_min_capacity() {
+    async fn test_available_capacity() {
         let mut broadcaster = Broadcaster::new(Default::default(), 0);
-        assert_eq!(broadcaster.min_capacity(), Broadcaster::MAX_CHUNKS);
+        assert_eq!(broadcaster.available_capacity(), Broadcaster::MAX_CHUNKS);
 
         let max_stuck_time = Duration::from_millis(50);
 
@@ -542,13 +570,14 @@ mod tests {
             SubscriberId::new(Default::default(), 1),
             sender,
             max_stuck_time,
+            false,
         );
         broadcaster.subscribers.push(subscriber);
-        assert_eq!(broadcaster.min_capacity(), 1);
+        assert_eq!(broadcaster.available_capacity(), 1);
 
         // The subscriber gets stuck.
         broadcaster.broadcast(Bytes::new());
-        assert_eq!(broadcaster.min_capacity(), 0);
+        assert_eq!(broadcaster.available_capacity(), 0);
         assert!(broadcaster.subscribers[0].stuck_start_time.is_some());
 
         // Sleep 100ms.
@@ -558,17 +587,46 @@ mod tests {
         // In the timeshift rebuild mode, the stuck time is never checked.
         assert!(!broadcaster.rebuild_mode);
         broadcaster.rebuild_mode = true;
-        assert_eq!(broadcaster.min_capacity(), 0);
+        assert_eq!(broadcaster.available_capacity(), 0);
         broadcaster.rebuild_mode = false;
 
         // `max_stuck_time` has already been reached.
         // Start dropping chunks.
-        assert_eq!(broadcaster.min_capacity(), Broadcaster::MAX_CHUNKS);
+        assert_eq!(broadcaster.available_capacity(), Broadcaster::MAX_CHUNKS);
 
         receiver.recv().await;
         // Now, the queue has space.
-        assert_eq!(broadcaster.min_capacity(), 1);
+        assert_eq!(broadcaster.available_capacity(), 1);
         assert!(broadcaster.subscribers[0].stuck_start_time.is_none());
+    }
+
+    #[test(tokio::test)]
+    async fn test_available_capacity_of_web_clients() {
+        let mut broadcaster = Broadcaster::new(Default::default(), 0);
+        let add = |broadcaster: &mut Broadcaster, n, size, web| {
+            let (sender, receiver) = mpsc::channel(size);
+            broadcaster.subscribers.push(Subscriber::new(
+                SubscriberId::new(Default::default(), n),
+                sender,
+                Duration::from_secs(60),
+                web,
+            ));
+            receiver
+        };
+
+        // Only the fastest client is waited for.
+        let _slow = add(&mut broadcaster, 1, 1, true);
+        let _fast = add(&mut broadcaster, 2, 3, true);
+        assert_eq!(broadcaster.available_capacity(), 3);
+        broadcaster.broadcast(Bytes::new());
+        assert_eq!(broadcaster.available_capacity(), 2);
+        broadcaster.broadcast(Bytes::new());
+        broadcaster.broadcast(Bytes::new());
+        assert_eq!(broadcaster.available_capacity(), 0);
+
+        // With an internal user, clients are not waited for.
+        let _recorder = add(&mut broadcaster, 3, 5, false);
+        assert_eq!(broadcaster.available_capacity(), 5);
     }
 
     #[test(tokio::test)]
@@ -588,6 +646,7 @@ mod tests {
                 .call(Subscribe {
                     id: SubscriberId::new(Default::default(), 1),
                     max_stuck_time: Default::default(),
+                    web: false,
                 })
                 .await
                 .unwrap();
@@ -596,6 +655,7 @@ mod tests {
                 .call(Subscribe {
                     id: SubscriberId::new(Default::default(), 2),
                     max_stuck_time: Default::default(),
+                    web: false,
                 })
                 .await
                 .unwrap();
@@ -641,6 +701,7 @@ mod tests {
                 .call(Subscribe {
                     id: SubscriberId::new(Default::default(), 1),
                     max_stuck_time: Default::default(),
+                    web: false,
                 })
                 .await
                 .unwrap();
@@ -649,6 +710,7 @@ mod tests {
                 .call(Subscribe {
                     id: SubscriberId::new(Default::default(), 2),
                     max_stuck_time: Default::default(),
+                    web: false,
                 })
                 .await
                 .unwrap();
@@ -763,8 +825,8 @@ mod tests {
     }
 
     #[async_trait]
-    impl Call<MinCapacity> for MockBroadcaster {
-        async fn call(&self, _msg: MinCapacity) -> actlet::Result<<MinCapacity as Message>::Reply> {
+    impl Call<Capacity> for MockBroadcaster {
+        async fn call(&self, _msg: Capacity) -> actlet::Result<<Capacity as Message>::Reply> {
             Ok(Broadcaster::MAX_CHUNKS)
         }
     }

@@ -83,6 +83,7 @@ struct TunerSubscription {
     id: TunerSubscriptionId,
     broadcaster: Address<Broadcaster>,
     max_stuck_time: std::time::Duration,
+    web: bool,
     decoded: bool,
 }
 
@@ -91,11 +92,13 @@ impl TunerSubscription {
         id: TunerSubscriptionId,
         broadcaster: Address<Broadcaster>,
         max_stuck_time: std::time::Duration,
+        web: bool,
     ) -> Self {
         Self {
             id,
             broadcaster,
             max_stuck_time,
+            web,
             decoded: false,
         }
     }
@@ -521,6 +524,7 @@ impl Handler<StartStreaming> for TunerManager {
             .call(Subscribe {
                 id: subscription.id,
                 max_stuck_time: subscription.max_stuck_time,
+                web: subscription.web,
             })
             .await;
         match result {
@@ -961,7 +965,12 @@ impl TunerSession {
         tracing::debug!(subscription.id = %id, %user.info, "Subscribed");
         self.subscribers.insert(serial_number, user.clone());
 
-        TunerSubscription::new(id, self.broadcaster.clone(), user.max_stuck_time())
+        TunerSubscription::new(
+            id,
+            self.broadcaster.clone(),
+            user.max_stuck_time(),
+            user.is_web(),
+        )
     }
 
     fn can_grab(&self, priority: TunerUserPriority) -> bool {
