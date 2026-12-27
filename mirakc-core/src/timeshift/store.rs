@@ -153,6 +153,9 @@ impl TimeshiftStore {
         let db = database(path, config)?;
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|err| database_error(err.into()))?;
+        // Everything is read once, so a large page cache only leaves freed memory behind.
+        conn.pragma_update(None, "cache_size", -64)
+            .map_err(|err| database_error(err.into()))?;
         let load = || -> rusqlite::Result<Loaded> {
             let service = meta(&conn, recorder, "service")?;
             Ok(Loaded {
