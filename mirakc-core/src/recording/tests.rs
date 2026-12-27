@@ -3775,3 +3775,45 @@ async fn test_only_near_schedules_are_kept_in_memory() {
     let program_ids = manager.dequeue_next_schedules(now + Duration::try_hours(1).unwrap());
     assert_eq!(program_ids, [(0, 1, 1).into()]);
 }
+
+#[test(tokio::test)]
+async fn test_scheduled_recording_starts_while_database_is_broken() {
+    let temp_dir = TempDir::new().unwrap();
+    let config = config_for_test(temp_dir.path());
+
+    // It's prepared a few seconds after the manager starts.
+    let start_at = Jst::now() + Duration::try_seconds(PREP_SECS + 3).unwrap();
+    let mut manager = recording_manager!(config.clone());
+    manager
+        .add_schedule(recording_schedule!(
+            RecordingScheduleState::Scheduled,
+            program!((0, 1, 1), start_at, "1h"),
+            service!((0, 1), "sv", channel_gr!("ch", "ch")),
+            recording_options!("1.m2ts", 0)
+        ))
+        .unwrap();
+    manager.save().await.unwrap();
+
+    let system = System::new();
+    {
+        let manager = system.spawn_actor(recording_manager!(config.clone())).await;
+        assert!(
+            manager
+                .call(QueryRecordingRecorders)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let mut events = observe_events(&manager).await;
+        connect_database(&config)
+            .execute_batch("DROP TABLE schedules")
+            .unwrap();
+
+        // Reported when the saving of the started recording fails.  `recording.started` is sent
+        // after it succeeds.
+        assert_eq!(events.recv().await.unwrap(), "record-broken");
+        let content = config.recording.basedir.as_ref().unwrap().join("1.m2ts");
+        assert!(content.exists());
+    }
+}
