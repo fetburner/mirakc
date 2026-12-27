@@ -12,6 +12,7 @@ use serde::Serialize;
 use tokio::io::AsyncBufReadExt;
 use tokio::io::BufReader;
 
+use super::store::TimeshiftStore;
 use super::*;
 use crate::command_util::*;
 use crate::config::*;
@@ -37,7 +38,9 @@ pub struct TimeshiftRecorder<T> {
     service: EpgService,
     // The `end` property of the last record equals to the last item in `points`
     // while recording.
+    // With `store`, only the records which have not been saved and the last one.
     records: IndexMap<TimeshiftRecordId, TimeshiftRecord>,
+    store: Option<TimeshiftStore>,
     // Each item in `points` corresponds to the start point of a chunk.
     // `points` contains some kind of "garbage" items.  See comments in
     // `save_data()` and `handle_start_recording()` for details.
@@ -88,6 +91,7 @@ impl<T> TimeshiftRecorder<T> {
             tuner_manager,
             service,
             records: IndexMap::new(),
+            store: None,
             points: VecDeque::with_capacity(max_chunks),
             recording: false,
             service_available: false,
@@ -131,6 +135,14 @@ impl<T> TimeshiftRecorder<T> {
     }
 
     fn do_load_data(&mut self) -> Result<usize, Error> {
+        if self
+            .config()
+            .data_file
+            .extension()
+            .is_some_and(|ext| ext == "sqlite3")
+        {
+            return self.load_database();
+        }
         if !Path::new(&self.config().data_file).exists() {
             return Ok(0);
         }
@@ -180,7 +192,58 @@ impl<T> TimeshiftRecorder<T> {
         Ok(self.records.len())
     }
 
-    fn save_data(&self) {
+    fn load_database(&mut self) -> Result<usize, Error> {
+        let (store, loaded) =
+            TimeshiftStore::open(&self.config().data_file, &self.name, &self.config.sqlite)?;
+        let matched = loaded
+            .service
+            .as_ref()
+            .is_none_or(|s| s.id == self.config().service_id)
+            && loaded
+                .chunk_size
+                .is_none_or(|n| n == self.config().chunk_size)
+            && loaded
+                .max_chunks
+                .is_none_or(|n| n == self.config().max_chunks());
+        if !matched {
+            return Err(Error::TimeshiftConfigInconsistent);
+        }
+        if let Some(service) = loaded.service {
+            self.service = service;
+        }
+        self.records = loaded
+            .last_record
+            .into_iter()
+            .map(|record| (record.id, record))
+            .collect();
+        self.points = loaded.points;
+        let len = store.len(&self.records);
+        self.store = Some(store);
+        Ok(len)
+    }
+
+    async fn save_data(&mut self) {
+        let chunk_size = self.config().chunk_size;
+        let max_chunks = self.config().max_chunks();
+        if let Some(ref mut store) = self.store {
+            let result = store
+                .save(
+                    &self.service,
+                    chunk_size,
+                    max_chunks,
+                    &mut self.records,
+                    &self.points,
+                )
+                .await;
+            if let Err(err) = result {
+                tracing::error!(%err, recorder.name = self.name, "Failed to save records");
+            }
+            return;
+        }
+        self.save_json_data();
+    }
+
+    fn save_json_data(&self) {
         let service = &self.service;
         let chunk_size = self.config().chunk_size;
         let max_chunks = self.config().max_chunks();
@@ -254,23 +317,56 @@ impl<T> TimeshiftRecorder<T> {
             start_time: self.start_time(),
             end_time: self.end_time(),
             duration: self.duration(),
-            num_records: self.records.len(),
+            num_records: self.num_records(),
             pipeline,
             recording: self.recording,
             current_record_id: self.current_record_id,
         }
     }
 
+    fn num_records(&self) -> usize {
+        match self.store {
+            Some(ref store) => store.len(&self.records),
+            None => self.records.len(),
+        }
+    }
+
     fn start_time(&self) -> Option<DateTime<Jst>> {
-        self.records
-            .first()
-            .map(|(_, record)| record.start.timestamp)
+        let stored = self.store.as_ref().and_then(|store| store.first_start());
+        stored.or_else(|| {
+            self.records
+                .first()
+                .map(|(_, record)| record.start.timestamp)
+        })
     }
 
     fn end_time(&self) -> Option<DateTime<Jst>> {
+        let stored = self.store.as_ref().and_then(|store| store.last_start());
         self.records
             .last()
             .map(|(_, record)| record.start.timestamp)
+            .or(stored)
+    }
+
+    async fn all_records(&self) -> Result<Vec<TimeshiftRecordModel>, Error> {
+        let mut records = match self.store {
+            Some(ref store) => store.records().await?,
+            None => IndexMap::new(),
+        };
+        records.extend(self.records.iter().map(|(id, r)| (*id, r.clone())));
+        Ok(records
+            .values()
+            .map(|r| r.get_model(self.config()))
+            .collect())
+    }
+
+    // The one in memory is newer than the one in the database.
+    async fn find_record(&self, id: TimeshiftRecordId) -> Result<Option<TimeshiftRecord>, Error> {
+        match (self.records.get(&id), &self.store) {
+            (Some(record), _) => Ok(Some(record.clone())),
+            (None, Some(store)) => store.record(id).await,
+            (None, None) => Ok(None),
+        }
     }
 
     fn duration(&self) -> Duration {
@@ -287,7 +383,7 @@ where
     T: Call<StartStreaming>,
     T: TriggerFactory<StopStreaming>,
 {
-    fn create_live_stream_source(
+    async fn create_live_stream_source(
         &self,
         record_id: Option<TimeshiftRecordId>,
     ) -> Result<TimeshiftLiveStreamSource, Error> {
@@ -297,20 +393,23 @@ where
         let name = self.name.clone();
         let file = self.config().ts_file.clone();
         let point = if let Some(id) = record_id {
-            let record = self.records.get(&id).ok_or(Error::ProgramNotFound)?;
-            record.start.clone()
+            let record = self.find_record(id).await?.ok_or(Error::ProgramNotFound)?;
+            record.start
         } else {
             self.points[0].clone()
         };
         Ok(TimeshiftLiveStreamSource { name, file, point })
     }
 
-    fn create_record_stream_source(
+    async fn create_record_stream_source(
         &self,
         record_id: TimeshiftRecordId,
         range: &Option<ContentRange>,
     ) -> Result<TimeshiftRecordStreamSource, Error> {
-        let record = self.records.get(&record_id).ok_or(Error::ProgramNotFound)?;
+        let record = self
+            .find_record(record_id)
+            .await?
+            .ok_or(Error::ProgramNotFound)?;
         record.create_record_stream_source(self.name.clone(), self.config(), range)
     }
 
@@ -488,12 +587,7 @@ where
         _msg: QueryTimeshiftRecords,
         _ctx: &mut Context<Self>,
     ) -> <QueryTimeshiftRecords as Message>::Reply {
-        let records = self
-            .records
-            .values()
-            .map(|record| record.get_model(self.config()))
-            .collect();
-        Ok(records)
+        self.all_records().await
     }
 }
 
@@ -509,8 +603,8 @@ where
         msg: QueryTimeshiftRecord,
         _ctx: &mut Context<Self>,
     ) -> <QueryTimeshiftRecord as Message>::Reply {
-        self.records
-            .get(&msg.record_id)
+        self.find_record(msg.record_id)
+            .await?
             .map(|record| record.get_model(self.config()))
             .ok_or(Error::RecordNotFound)
     }
@@ -528,7 +622,7 @@ where
         msg: CreateTimeshiftLiveStreamSource,
         _ctx: &mut Context<Self>,
     ) -> <CreateTimeshiftLiveStreamSource as Message>::Reply {
-        self.create_live_stream_source(msg.record_id)
+        self.create_live_stream_source(msg.record_id).await
     }
 }
 
@@ -545,6 +639,7 @@ where
         _ctx: &mut Context<Self>,
     ) -> <CreateTimeshiftRecordStreamSource as Message>::Reply {
         self.create_record_stream_source(msg.record_id, &msg.range)
+            .await
     }
 }
 
@@ -758,7 +853,7 @@ impl<T> TimeshiftRecorder<T> {
     async fn handle_chunk(&mut self, point: TimeshiftPoint) {
         self.maintain();
         self.append_point(&point);
-        self.save_data();
+        self.save_data().await;
         let msg = TimeshiftEvent::Timeline {
             recorder: self.name.clone(),
             start_time: self.start_time(),
@@ -837,6 +932,9 @@ impl<T> TimeshiftRecorder<T> {
         self.invalidate_first_chunk();
         self.purge_expired_records();
         self.crop_record_to_be_overwritten();
+        if let Some(ref mut store) = self.store {
+            store.expire(self.points[0].clone());
+        }
     }
 
     fn invalidate_first_chunk(&mut self) {
@@ -1171,6 +1269,142 @@ mod tests {
         recorder.wait().await;
 
         system.shutdown().await;
+    }
+
+    // The SQLite store (#84) has to behave like the JSON file, also after a restart.
+    #[test(tokio::test)]
+    async fn test_timeshift_recorder_sqlite_store() {
+        let temp_dir = TempDir::new().unwrap();
+        let json_config = create_small_config(temp_dir.path(), "data-file.json");
+        let db_config = create_small_config(temp_dir.path(), "data-file.sqlite3");
+
+        let mut json = recorder!(json_config.clone());
+        let mut db = recorder!(db_config.clone());
+        json.load_data();
+        db.load_data();
+
+        let chunk_size = json.config().chunk_size as u64;
+        let file_size = json.config().max_file_size();
+        let base = jst!("2021-01-01T00:00:00+09:00");
+        // A step is 10 seconds.  Records of various lengths, over more chunks than are kept.
+        let at = |step: i64| TimeshiftPoint {
+            timestamp: base + Duration::try_seconds(step * 10).unwrap(),
+            pos: (step as u64 * chunk_size / 4) % file_size,
+        };
+        let lengths = [2, 9, 3, 1, 14, 6, 2, 2, 30, 1, 1, 5];
+        let mut step = 0;
+        for round in 0..3 {
+            for (i, length) in lengths.iter().enumerate() {
+                let program_id = ProgramId::new(0.into(), 1.into(), (i as u16 + 1).into());
+                let start = step;
+                for k in 0..=*length {
+                    if step % 4 == 0 {
+                        let point = TimeshiftPoint {
+                            pos: (step as u64 / 4 * chunk_size) % file_size,
+                            ..at(step)
+                        };
+                        json.handle_chunk(point.clone()).await;
+                        db.handle_chunk(point).await;
+                    }
+                    for recorder in [&mut json, &mut db] {
+                        let event = EitEvent {
+                            event_id: (i as u16 + 1).into(),
+                            start_time: Some(base.timestamp_millis()),
+                            duration: Some(60_000),
+                            scrambled: false,
+                            descriptors: vec![],
+                        };
+                        if k == 0 {
+                            recorder
+                                .handle_event_start(program_id, event, at(start))
+                                .await;
+                        } else if k == *length {
+                            recorder.handle_event_end(program_id, event, at(step)).await;
+                        } else {
+                            recorder
+                                .handle_event_update(program_id, event, at(step))
+                                .await;
+                        }
+                    }
+                    assert_same(&json, &db).await;
+                    if k < *length {
+                        step += 1;
+                    }
+                }
+                step += 1;
+            }
+            // Restart both after saving them.
+            while step % 4 != 0 {
+                step += 1;
+            }
+            let point = TimeshiftPoint {
+                pos: (step as u64 / 4 * chunk_size) % file_size,
+                ..at(step)
+            };
+            json.handle_chunk(point.clone()).await;
+            db.handle_chunk(point).await;
+            assert_same(&json, &db).await;
+            assert!(db.records.len() <= 1, "round {round}");
+            // What timeshift-fs reads.
+            let data = super::super::read_database(&db.config().data_file, "test").unwrap();
+            assert_eq!(data.records.len(), json.records.len());
+            assert_eq!(data.points.len(), json.points.len());
+            for (record, expected) in data.records.values().zip(json.records.values()) {
+                assert_eq!(record.id, expected.id);
+                assert_eq!(record.start.pos, expected.start.pos);
+                assert_eq!(record.end.pos, expected.end.pos);
+            }
+            json = recorder!(json_config.clone());
+            db = recorder!(db_config.clone());
+            json.load_data();
+            db.load_data();
+            assert_same(&json, &db).await;
+            step += 1;
+        }
+        assert!(json.num_records() > 1);
+        assert!(json.num_records() < 3 * lengths.len());
+    }
+
+    async fn assert_same<T>(json: &TimeshiftRecorder<T>, db: &TimeshiftRecorder<T>) {
+        let summary = |records: Vec<TimeshiftRecordModel>| {
+            records
+                .into_iter()
+                .map(|r| (r.id, r.program.id, r.start_time, r.end_time, r.size))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            summary(json.all_records().await.unwrap()),
+            summary(db.all_records().await.unwrap())
+        );
+        assert_eq!(json.num_records(), db.num_records());
+        assert_eq!(json.start_time(), db.start_time());
+        assert_eq!(json.end_time(), db.end_time());
+    }
+
+    fn create_small_config<P: AsRef<Path>>(dir: P, data_file: &str) -> Arc<Config> {
+        let ts_file = dir.as_ref().join("ts-file.m2ts");
+        let data_file = dir.as_ref().join(data_file);
+        Arc::new(
+            serde_norway::from_str::<Config>(&format!(
+                r#"
+                timeshift:
+                  command: true
+                  recorders:
+                    test:
+                      service-id: 1
+                      ts-file: {}
+                      data-file: {}
+                      num-chunks: 8
+                      uses:
+                        tuner: tuner
+                        channel-type: GR
+                        channel: ch
+                "#,
+                ts_file.display(),
+                data_file.display()
+            ))
+            .unwrap(),
+        )
     }
 
     fn create_config<P: AsRef<Path>>(dir: P) -> Arc<Config> {

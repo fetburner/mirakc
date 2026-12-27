@@ -1,0 +1,442 @@
+diff --git a/mirakc-core/src/recording/mod.rs b/mirakc-core/src/recording/mod.rs
+index a5cf1f0b..f15bf9a0 100644
+--- a/mirakc-core/src/recording/mod.rs
++++ b/mirakc-core/src/recording/mod.rs
+@@ -9,7 +9,6 @@ mod tests;
+ #[cfg(test)]
+ pub(crate) mod stub;
+ 
+-use std::collections::BinaryHeap;
+ use std::collections::HashMap;
+ use std::collections::HashSet;
+ use std::path::Path;
+@@ -91,14 +90,6 @@ pub struct RecordingManager<T, E, O> {
+ 
+     sha256_calculator: Option<Address<Sha256Calculator>>,
+ 
+-    // We use two types for managing recording schedules.  `std` provides
+-    // `BTreeMap` for representing an ordered map, but it cannot provides the
+-    // following two functionalities:
+-    //
+-    // * A priority queue sorted by the start time of each recording schedule
+-    // * A hash map for a quick access to each recording schedule by a program
+-    //   ID
+-    queue: BinaryHeap<QueueItem>,
+     schedules: Schedules,
+     history: History,
+     store: Store,
+@@ -135,7 +126,6 @@ impl<T, E, O> RecordingManager<T, E, O> {
+             epg,
+             onair_program_tracker,
+             sha256_calculator: None,
+-            queue: Default::default(),
+             schedules: Default::default(),
+             history: Default::default(),
+             store: Default::default(),
+@@ -393,30 +383,77 @@ impl<T, E, O> RecordingManager<T, E, O> {
+         }
+     }
+ 
+-    fn rebuild_queue(&mut self) {
+-        self.queue.clear();
+-        let schedules = self
+-            .schedules
+-            .values()
+-            .filter(|schedule| schedule.is_ready_for_recording());
+-        for schedule in schedules {
+-            self.queue.push(QueueItem {
+-                program_id: schedule.program.id,
+-                start_at: schedule.program.start_at.unwrap(),
+-                priority: schedule.options.priority,
+-            });
++    // The schedules to be started by `until`, or the next one without it, in the order of the
++    // queue.  The database has what has been saved.  What has been changed since then is taken
++    // from the memory, and everything is if the database cannot be read.
++    async fn queue(&mut self, until: Option<DateTime<Jst>>) -> Vec<QueueItem> {
++        let changed = self.schedules.changed().clone();
++        let until_ms = until.map(|t| t.timestamp_millis());
++        let stored = match self.store.queue(&self.config, changed, until_ms).await {
++            Ok(stored) => stored,
++            Err(err) => {
++                tracing::error!(%err, "Failed to read the queue");
++                None
++            }
++        };
++        let from_memory = |schedule: &RecordingSchedule| QueueItem {
++            program_id: schedule.program.id,
++            start_at: schedule.program.start_at.unwrap(),
++            priority: schedule.options.priority,
++        };
++        // A row which has not been loaded, e.g. one which cannot be parsed, would hide the ones
++        // behind it.
++        let stored = stored.filter(|rows| {
++            rows.iter()
++                .all(|(program_id, ..)| self.schedules.contains_key(program_id))
++        });
++        let mut items: Vec<QueueItem> = match stored {
++            Some(rows) => {
++                let stored = rows
++                    .iter()
++                    .filter_map(|(program_id, ..)| self.schedules.get(program_id))
++                    .map(from_memory);
++                let unsaved = self
++                    .schedules
++                    .changed()
++                    .iter()
++                    .filter_map(|program_id| self.schedules.get(program_id))
++                    .filter(|schedule| schedule.is_ready_for_recording())
++                    .map(from_memory);
++                stored.chain(unsaved).collect()
++            }
++            None => self
++                .schedules
++                .values()
++                .filter(|schedule| schedule.is_ready_for_recording())
++                .map(from_memory)
++                .collect(),
++        };
++        items.sort_by(|a, b| b.cmp(a));
++        match until {
++            Some(until) => items.retain(|item| item.start_at <= until),
++            None => items.truncate(1),
+         }
++        items
+     }
+ 
+-    fn set_timer<C>(&mut self, ctx: &C)
++    async fn update_timer<C>(&mut self, ctx: &C)
++    where
++        C: Spawn + EmitterFactory<ProcessRecording>,
++    {
++        let next = self.queue(None).await.first().map(|item| item.start_at);
++        self.set_timer(next, ctx);
++    }
++
++    fn set_timer<C>(&mut self, next: Option<DateTime<Jst>>, ctx: &C)
+     where
+         C: Spawn + EmitterFactory<ProcessRecording>,
+     {
+         if let Some(token) = self.timer_token.take() {
+             token.cancel();
+         }
+-        if let Some(schedule) = self.queue.peek() {
+-            let expires_at = schedule.start_at - Duration::try_seconds(PREP_SECS).unwrap();
++        if let Some(start_at) = next {
++            let expires_at = start_at - Duration::try_seconds(PREP_SECS).unwrap();
+             let duration = match (expires_at - Jst::now()).to_std() {
+                 Ok(duration) => {
+                     tracing::debug!(%expires_at, "Set timer");
+@@ -713,8 +750,7 @@ where
+         }
+         self.load_schedules().await;
+         self.recover_interrupted_recordings(ctx).await;
+-        self.rebuild_queue();
+-        self.set_timer(ctx);
++        self.update_timer(ctx).await;
+ 
+         if self.config.recording.is_records_api_enabled() {
+             let calculator = self.sha256_calculator.clone().unwrap();
+@@ -893,8 +929,7 @@ where
+         {
+             self.commit_or_retry(ctx).await;
+         }
+-        self.rebuild_queue();
+-        self.set_timer(ctx);
++        self.update_timer(ctx).await;
+         self.query_schedule(program_id)
+     }
+ }
+@@ -1003,8 +1038,7 @@ where
+                 if schedule.is_recording() {
+                     let _ = self.stop_recorder(program_id);
+                 }
+-                self.rebuild_queue();
+-                self.set_timer(ctx);
++                self.update_timer(ctx).await;
+                 Ok(schedule)
+             }
+             None => {
+@@ -1098,8 +1132,7 @@ where
+         for schedule in removed.iter().filter(|s| s.is_recording()) {
+             let _ = self.stop_recorder(schedule.program.id);
+         }
+-        self.rebuild_queue();
+-        self.set_timer(ctx);
++        self.update_timer(ctx).await;
+         Ok(())
+     }
+ }
+@@ -1508,11 +1541,10 @@ where
+         let mut changed = false;
+ 
+         if self.maintain_schedules(now).await {
+-            self.rebuild_queue();
+             changed = true;
+         }
+ 
+-        let program_ids = self.dequeue_next_schedules(now);
++        let program_ids = self.dequeue_next_schedules(now).await;
+         if !program_ids.is_empty() {
+             changed = true;
+         }
+@@ -1526,7 +1558,7 @@ where
+             changed = true;
+         }
+ 
+-        self.set_timer(ctx);
++        self.update_timer(ctx).await;
+         if changed || !self.pending_events.is_empty() {
+             self.commit_or_retry(ctx).await;
+         }
+@@ -1602,19 +1634,10 @@ impl<T, E, O> RecordingManager<T, E, O> {
+         changed
+     }
+ 
+-    fn dequeue_next_schedules(&mut self, now: DateTime<Jst>) -> Vec<ProgramId> {
+-        let mut program_ids = vec![];
+-        let prep_secs = Duration::try_seconds(PREP_SECS).unwrap();
+-        while let Some(schedule) = self.queue.peek() {
+-            if schedule.start_at - now <= prep_secs {
+-                let schedule = self.queue.pop().unwrap();
+-                debug_assert!(self.schedules.contains_key(&schedule.program_id));
+-                program_ids.push(schedule.program_id);
+-            } else {
+-                break;
+-            }
+-        }
+-        program_ids
++    async fn dequeue_next_schedules(&mut self, now: DateTime<Jst>) -> Vec<ProgramId> {
++        let until = now + Duration::try_seconds(PREP_SECS).unwrap();
++        let items = self.queue(Some(until)).await;
++        items.into_iter().map(|item| item.program_id).collect()
+     }
+ 
+     fn maintain_history(&mut self, now: DateTime<Jst>) -> bool {
+@@ -2796,8 +2819,7 @@ where
+         let changed = self.handle_tuner_available(&msg.channel_types);
+         if changed {
+             self.commit_or_retry(ctx).await;
+-            self.rebuild_queue();
+-            self.set_timer(ctx);
++            self.update_timer(ctx).await;
+         }
+     }
+ }
+@@ -2847,8 +2869,7 @@ where
+         let changed = self.update_schedules_by_epg_services(&msg.services).await;
+         if changed {
+             self.commit_or_retry(ctx).await;
+-            self.rebuild_queue();
+-            self.set_timer(ctx);
++            self.update_timer(ctx).await;
+         }
+     }
+ }
+@@ -2924,8 +2945,7 @@ where
+             .await;
+         if changed {
+             self.commit_or_retry(ctx).await;
+-            self.rebuild_queue();
+-            self.set_timer(ctx);
++            self.update_timer(ctx).await;
+         }
+     }
+ }
+@@ -3074,8 +3094,7 @@ where
+ 
+         if changed || !self.pending_events.is_empty() {
+             self.commit_or_retry(ctx).await;
+-            self.rebuild_queue();
+-            self.set_timer(ctx);
++            self.update_timer(ctx).await;
+         }
+     }
+ }
+diff --git a/mirakc-core/src/recording/store.rs b/mirakc-core/src/recording/store.rs
+index 8d166790..dfddcc50 100644
+--- a/mirakc-core/src/recording/store.rs
++++ b/mirakc-core/src/recording/store.rs
+@@ -75,6 +75,11 @@ impl Schedules {
+         schedule
+     }
+ 
++    /// The program IDs which have been changed since the last save.
++    pub fn changed(&self) -> &HashSet<ProgramId> {
++        &self.changed
++    }
++
+     pub fn take_all(&mut self) -> Vec<RecordingSchedule> {
+         self.changed.extend(self.map.keys().copied());
+         std::mem::take(&mut self.map).into_values().collect()
+@@ -209,6 +214,46 @@ impl Store {
+         Ok(())
+     }
+ 
++    /// The schedules which wait for recording in the order of the queue: those which start by
++    /// `until`, or only the next ones.  `excluded` ones are skipped.  `None` without a database.
++    pub async fn queue(
++        &mut self,
++        config: &Config,
++        excluded: HashSet<ProgramId>,
++        until: Option<i64>,
++    ) -> Result<Option<Vec<(ProgramId, i64, i32)>>, StoreError> {
++        let db = match self.database(config)? {
++            Some(db) => db,
++            None => return Ok(None),
++        };
++        let excluded: HashSet<i64> = excluded.into_iter().map(to_key).collect();
++        let rows = db
++            .read(move |tx| {
++                let mut stmt = tx.prepare(
++                    "SELECT program_id, start_at, priority FROM schedules INDEXED BY schedules_queue \
++                     WHERE state IN ('scheduled', 'tracking') ORDER BY start_at, priority DESC",
++                )?;
++                let mut rows = stmt.query([])?;
++                let mut queue = vec![];
++                while let Some(row) = rows.next()? {
++                    let (program_id, start_at): (i64, i64) = (row.get(0)?, row.get(1)?);
++                    if excluded.contains(&program_id) {
++                        continue;
++                    }
++                    if until.is_some_and(|until| start_at > until) {
++                        break;
++                    }
++                    queue.push((ProgramId::from(program_id as u64), start_at, row.get(2)?));
++                    if until.is_none() {
++                        break;
++                    }
++                }
++                Ok(queue)
++            })
++            .await?;
++        Ok(Some(rows))
++    }
++
+     /// Writes the pending changes and `records` in one transaction.  Returns the number of rows
+     /// written.
+     pub async fn save(
+diff --git a/mirakc-core/src/recording/tests.rs b/mirakc-core/src/recording/tests.rs
+index 10292d5b..10004d12 100644
+--- a/mirakc-core/src/recording/tests.rs
++++ b/mirakc-core/src/recording/tests.rs
+@@ -881,14 +881,14 @@ async fn test_io_error_fails_recording() {
+     }
+ }
+ 
+-#[test]
+-fn test_rebuild_queue() {
++#[test(tokio::test)]
++async fn test_queue() {
+     let now = Jst::now();
+ 
+     let temp_dir = TempDir::new().unwrap();
+     let config = config_for_test(temp_dir.path());
+ 
+-    let mut manager = recording_manager!(config);
++    let mut manager = recording_manager!(config.clone());
+ 
+     let schedule = recording_schedule!(
+         RecordingScheduleState::Scheduled,
+@@ -935,17 +935,34 @@ fn test_rebuild_queue() {
+     let result = manager.add_schedule(schedule);
+     assert_matches!(result, Ok(()));
+ 
+-    manager.rebuild_queue();
+-    assert_matches!(manager.queue.pop(), Some(item) => {
+-        assert_eq!(item.program_id, (0, 1, 3).into());
+-    });
+-    assert_matches!(manager.queue.pop(), Some(item) => {
+-        assert_eq!(item.program_id, (0, 1, 2).into());
+-    });
+-    assert_matches!(manager.queue.pop(), Some(item) => {
+-        assert_eq!(item.program_id, (0, 1, 1).into());
+-    });
+-    assert_matches!(manager.queue.pop(), None);
++    let expected: Vec<ProgramId> = [(0, 1, 3), (0, 1, 2), (0, 1, 1)].map(From::from).into();
++    let queue = async |manager: &mut TestManager| {
++        let until = now + Duration::try_days(1).unwrap();
++        let items = manager.queue(Some(until)).await;
++        items.iter().map(|item| item.program_id).collect_vec()
++    };
++    // Before saving, and from the database after it.
++    assert_eq!(queue(&mut manager).await, expected);
++    manager.save().await.unwrap();
++    assert_eq!(queue(&mut manager).await, expected);
++    assert_eq!(manager.queue(None).await.len(), 1);
++
++    // A row which cannot be loaded doesn't hide the schedules behind it.
++    connect_database(&config)
++        .execute(
++            "INSERT INTO schedules (program_id, state, start_at, priority, data)
++             VALUES (1, 'scheduled', 0, 0, 'broken')",
++            [],
++        )
++        .unwrap();
++    assert_eq!(manager.queue(None).await[0].program_id, expected[0]);
++    assert_eq!(queue(&mut manager).await, expected);
++
++    // Nor does a database which cannot be read.
++    connect_database(&config)
++        .execute_batch("DROP TABLE schedules")
++        .unwrap();
++    assert_eq!(queue(&mut manager).await, expected);
+ }
+ 
+ #[allow(clippy::get_first)]
+@@ -3672,3 +3689,56 @@ mockall::mock! {
+         async fn emit(&self, msg: ContentSha256Calculated);
+     }
+ }
++
++#[test(tokio::test)]
++#[ignore]
++async fn bench_queue() {
++    for n in [10u16, 100, 1000] {
++        let now = Jst::now();
++        let temp_dir = TempDir::new().unwrap();
++        let config = config_for_test(temp_dir.path());
++        let mut manager = recording_manager!(config.clone());
++        for eid in 1..=n {
++            let schedule = recording_schedule!(
++                RecordingScheduleState::Scheduled,
++                program!((0, 1, eid), now + Duration::try_hours(eid as i64).unwrap()),
++                service!((0, 1), "sv", channel_gr!("ch", "ch")),
++                recording_options!(format!("{eid}.m2ts"), 0)
++            );
++            manager.add_schedule(schedule).unwrap();
++        }
++        manager.save().await.unwrap();
++
++        let mut samples = vec![];
++        for _ in 0..1000 {
++            let start = std::time::Instant::now();
++            let mut heap = std::collections::BinaryHeap::new();
++            for schedule in manager.schedules.values().filter(|s| s.is_ready_for_recording()) {
++                heap.push(QueueItem {
++                    program_id: schedule.program.id,
++                    start_at: schedule.program.start_at.unwrap(),
++                    priority: schedule.options.priority,
++                });
++            }
++            std::hint::black_box(heap.peek().map(|item| item.start_at));
++            samples.push(start.elapsed().as_secs_f64() * 1e6);
++        }
++        samples.sort_by(f64::total_cmp);
++        let (heap_p50, heap_p99) = (samples[500], samples[990]);
++
++        samples.clear();
++        for _ in 0..1000 {
++            let start = std::time::Instant::now();
++            std::hint::black_box(manager.queue(None).await);
++            samples.push(start.elapsed().as_secs_f64() * 1e6);
++        }
++        samples.sort_by(f64::total_cmp);
++        println!(
++            "n={n} heap_p50_us={heap_p50:.1} heap_p99_us={heap_p99:.1} \
++             sql_p50_us={:.1} sql_p99_us={:.1} item_bytes={}",
++            samples[500],
++            samples[990],
++            std::mem::size_of::<QueueItem>(),
++        );
++    }
++}

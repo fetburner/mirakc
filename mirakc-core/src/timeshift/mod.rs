@@ -6,6 +6,7 @@ mod filereader;
 mod manager;
 mod models;
 mod recorder;
+mod store;
 
 #[cfg(test)]
 pub(crate) mod stub;
@@ -22,6 +23,7 @@ use crate::models::TimeshiftRecordId;
 
 pub use manager::TimeshiftManager;
 pub use models::*;
+pub use store::read_database;
 
 // Used only for suppressing noisy logs in the rebuild mode.
 pub(crate) fn is_rebuild_mode() -> bool {
