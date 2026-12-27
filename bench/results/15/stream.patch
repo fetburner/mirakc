@@ -1,0 +1,159 @@
+diff --git a/mirakc-core/src/recording/mod.rs b/mirakc-core/src/recording/mod.rs
+index a5cf1f0b..5a9f6a1a 100644
+--- a/mirakc-core/src/recording/mod.rs
++++ b/mirakc-core/src/recording/mod.rs
+@@ -1917,6 +1917,67 @@ impl<T, E, O> RecordingManager<T, E, O> {
+     }
+ }
+ 
++// query records as JSON (measurement of #15, not to be merged)
++
++pub type RecordEncoder = fn(Record, Option<u64>, &mut Vec<u8>) -> serde_json::Result<()>;
++
++#[derive(Message)]
++#[reply(Result<Vec<u8>, Error>)]
++pub struct QueryRecordsJson(pub RecordEncoder);
++
++#[async_trait]
++impl<T, E, O> Handler<QueryRecordsJson> for RecordingManager<T, E, O>
++where
++    T: Clone + Send + Sync + 'static,
++    T: Call<tuner::RegisterEmitter>,
++    T: Call<StartStreaming>,
++    T: TriggerFactory<StopStreaming>,
++    E: Send + Sync + 'static,
++    E: Call<QueryClock>,
++    E: Call<QueryProgramsByIds>,
++    E: Call<QueryService>,
++    E: Call<epg::RegisterEmitter>,
++    O: Clone + Send + Sync + 'static,
++    O: Call<onair::RegisterEmitter>,
++{
++    async fn handle(
++        &mut self,
++        msg: QueryRecordsJson,
++        _ctx: &mut Context<Self>,
++    ) -> <QueryRecordsJson as Message>::Reply {
++        if !self.config.recording.is_records_api_enabled() {
++            return Err(Error::WrongConfig("config.recording.records-dir"));
++        }
++        let config = self.config.clone();
++        let body = std::sync::Arc::new(std::sync::Mutex::new(vec![b'[']));
++        let output = body.clone();
++        self.store
++            .scan_records(&self.config, move |record_id, data| -> Option<()> {
++                match serde_json::from_str::<Record>(data) {
++                    Ok(record) => {
++                        let size = content_size(&config, &record);
++                        let mut body = output.lock().unwrap();
++                        let start = body.len();
++                        if start > 1 {
++                            body.push(b',');
++                        }
++                        if let Err(err) = (msg.0)(record, size, &mut body) {
++                            tracing::warn!(%record_id, %err, "Failed to encode, skip");
++                            body.truncate(start);
++                        }
++                    }
++                    Err(err) => tracing::warn!(%record_id, %err, "Failed to load, skip"),
++                }
++                None
++            })
++            .await
++            .map_err(std::io::Error::other)?;
++        let mut body = std::mem::take(&mut *body.lock().unwrap());
++        body.push(b']');
++        Ok(body)
++    }
++}
++
+ // query record
+ 
+ #[derive(Message)]
+diff --git a/mirakc-core/src/recording/stub.rs b/mirakc-core/src/recording/stub.rs
+index 0ef0ddee..f45aa663 100644
+--- a/mirakc-core/src/recording/stub.rs
++++ b/mirakc-core/src/recording/stub.rs
+@@ -69,6 +69,16 @@ impl Call<QueryRecordingSchedules> for RecordingManagerStub {
+     }
+ }
+ 
++#[async_trait]
++impl Call<QueryRecordsJson> for RecordingManagerStub {
++    async fn call(
++        &self,
++        _msg: QueryRecordsJson,
++    ) -> actlet::Result<<QueryRecordsJson as Message>::Reply> {
++        Ok(Ok(b"[]".to_vec()))
++    }
++}
++
+ #[async_trait]
+ impl Call<QueryRecords> for RecordingManagerStub {
+     async fn call(&self, _msg: QueryRecords) -> actlet::Result<<QueryRecords as Message>::Reply> {
+diff --git a/mirakc-core/src/web/api/mod.rs b/mirakc-core/src/web/api/mod.rs
+index 1c3b79cc..96e8bd26 100644
+--- a/mirakc-core/src/web/api/mod.rs
++++ b/mirakc-core/src/web/api/mod.rs
+@@ -77,6 +77,7 @@ where
+     R: Call<crate::recording::QueryRecordingSchedule>,
+     R: Call<crate::recording::QueryRecordingSchedules>,
+     R: Call<crate::recording::QueryRecords>,
++    R: Call<crate::recording::QueryRecordsJson>,
+     R: Call<crate::recording::RemoveRecord>,
+     R: Call<crate::recording::RemoveRecordingSchedule>,
+     R: Call<crate::recording::RemoveRecordingSchedules>,
+diff --git a/mirakc-core/src/web/api/recording/records/mod.rs b/mirakc-core/src/web/api/recording/records/mod.rs
+index 274388a1..22f28387 100644
+--- a/mirakc-core/src/web/api/recording/records/mod.rs
++++ b/mirakc-core/src/web/api/recording/records/mod.rs
+@@ -30,17 +30,20 @@ use crate::recording::RecordingStatus;
+ )]
+ pub(in crate::web::api) async fn list<R>(
+     State(RecordingManagerExtractor(recording_manager)): State<RecordingManagerExtractor<R>>,
+-) -> Result<Json<Vec<WebRecord>>, Error>
++) -> Result<([(axum::http::HeaderName, &'static str); 1], Vec<u8>), Error>
+ where
+-    R: Call<recording::QueryRecords>,
++    R: Call<recording::QueryRecordsJson>,
+ {
+-    let records: Vec<WebRecord> = recording_manager
+-        .call(recording::QueryRecords)
+-        .await??
+-        .into_iter()
+-        .map(WebRecord::from)
+-        .collect();
+-    Ok(Json(records))
++    // Measurement of #15: each record is encoded as soon as it's read.
++    let body = recording_manager
++        .call(recording::QueryRecordsJson(|record, size, out| {
++            serde_json::to_writer(out, &WebRecord::from((record, size)))
++        }))
++        .await??;
++    Ok((
++        [(axum::http::header::CONTENT_TYPE, "application/json")],
++        body,
++    ))
+ }
+ 
+ /// Gets metadata of a record.
+diff --git a/mirakc-core/src/web/mod.rs b/mirakc-core/src/web/mod.rs
+index c2e211e9..7d408a67 100644
+--- a/mirakc-core/src/web/mod.rs
++++ b/mirakc-core/src/web/mod.rs
+@@ -88,6 +88,7 @@ where
+     R: Call<crate::recording::QueryRecordingSchedule>,
+     R: Call<crate::recording::QueryRecordingSchedules>,
+     R: Call<crate::recording::QueryRecords>,
++    R: Call<crate::recording::QueryRecordsJson>,
+     R: Call<crate::recording::RegisterEmitter>,
+     R: Call<crate::recording::RemoveRecord>,
+     R: Call<crate::recording::RemoveRecordingSchedule>,
+@@ -166,6 +167,7 @@ where
+     R: Call<crate::recording::QueryRecordingSchedule>,
+     R: Call<crate::recording::QueryRecordingSchedules>,
+     R: Call<crate::recording::QueryRecords>,
++    R: Call<crate::recording::QueryRecordsJson>,
+     R: Call<crate::recording::RegisterEmitter>,
+     R: Call<crate::recording::RemoveRecord>,
+     R: Call<crate::recording::RemoveRecordingSchedule>,
