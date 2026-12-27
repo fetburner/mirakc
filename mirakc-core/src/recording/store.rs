@@ -27,6 +27,7 @@ use super::RecordingScheduleState;
 use super::RecordingStatus;
 use crate::config::Config;
 use crate::models::ProgramId;
+use crate::models::ServiceId;
 use crate::sqlite::Database;
 
 pub fn make_database_path(config: &Config) -> Option<PathBuf> {
@@ -37,7 +38,13 @@ pub fn make_database_path(config: &Config) -> Option<PathBuf> {
         .map(|basedir| basedir.join("mirakc.sqlite3"))
 }
 
-/// Schedules which have not been done.
+/// The database is the only complete list of the schedules which have not been done.  Those which
+/// start within this time are kept in memory, so that they are recorded even if the database cannot
+/// be read.
+pub(super) const SCHEDULE_HORIZON_HOURS: i64 = 24;
+
+/// Schedules in memory: recording ones, ones which start soon, ones which have not been saved, and
+/// ones being worked on.
 ///
 /// It can be read as a `HashMap`.  All the changes have to be made through its own methods, which
 /// remember the program IDs to be saved.
@@ -82,10 +89,38 @@ impl Schedules {
         std::mem::take(&mut self.map).into_values().collect()
     }
 
-    /// Adds a schedule which is already in the database.
+    /// Adds a schedule which is already in the database, unless the one in memory is newer.
     fn insert_saved(&mut self, schedule: RecordingSchedule) {
-        self.map.insert(schedule.program.id, schedule);
+        let program_id = schedule.program.id;
+        // A changed one which is not in the map has been removed.
+        if !self.changed.contains(&program_id) {
+            self.map.entry(program_id).or_insert(schedule);
+        }
     }
+
+    /// Drops the saved schedules which don't have to be in memory.
+    pub fn evict(&mut self, now: DateTime<Jst>) {
+        let horizon = schedule_horizon(now);
+        let changed = &self.changed;
+        self.map.retain(|program_id, schedule| {
+            changed.contains(program_id)
+                || schedule.is_recording()
+                || schedule.program.start_at.unwrap() <= horizon
+        });
+    }
+}
+
+fn schedule_horizon(now: DateTime<Jst>) -> DateTime<Jst> {
+    now + Duration::try_hours(SCHEDULE_HORIZON_HOURS).unwrap()
+}
+
+/// Which schedules to read from the database into memory.
+pub(super) enum Selection {
+    /// Recording ones and ones which start soon.
+    Near(DateTime<Jst>),
+    Program(ProgramId),
+    Service(ServiceId),
+    All,
 }
 
 /// The changes to the history which have not been saved.  The history itself is in the database
@@ -174,30 +209,77 @@ pub(super) struct Store {
 }
 
 impl Store {
-    /// Fills `schedules` with the saved ones.
+    /// Reads the selected schedules into memory.
     pub async fn load(
         &mut self,
         config: &Config,
         schedules: &mut Schedules,
+        selection: Selection,
     ) -> Result<(), StoreError> {
         let db = match self.database(config)? {
             Some(db) => db,
             None => return Ok(()),
         };
 
-        let result = db.read(|tx| select(tx, "SELECT data FROM schedules")).await;
-        let saved_schedules = match result {
-            Ok(saved) => saved,
-            Err(err) => {
-                self.state = State::Unavailable;
-                return Err(err.into());
-            }
+        let (condition, values) = match selection {
+            Selection::Near(now) => (
+                "state = 'recording' OR start_at <= ?1",
+                vec![schedule_horizon(now).timestamp_millis()],
+            ),
+            Selection::Program(program_id) => ("program_id = ?1", vec![to_key(program_id)]),
+            Selection::Service(service_id) => (
+                "program_id BETWEEN ?1 AND ?2",
+                vec![
+                    to_key(ProgramId::first_of(service_id)),
+                    to_key(ProgramId::last_of(service_id)),
+                ],
+            ),
+            Selection::All => ("TRUE", vec![]),
         };
+        let sql = format!("SELECT data FROM schedules WHERE {condition}");
+        let saved = db.read(move |tx| select_with(tx, &sql, values)).await?;
 
-        for schedule in parse(saved_schedules) {
+        for schedule in parse(saved) {
             schedules.insert_saved(schedule);
         }
         Ok(())
+    }
+
+    /// The saved schedules in the order of recording.
+    pub async fn schedules(
+        &mut self,
+        config: &Config,
+    ) -> Result<Vec<RecordingSchedule>, StoreError> {
+        let db = self.records_database(config)?;
+        let data = db
+            .read(|tx| {
+                select(
+                    tx,
+                    "SELECT data FROM schedules ORDER BY start_at, priority DESC, program_id",
+                )
+            })
+            .await?;
+        Ok(parse(data).collect())
+    }
+
+    /// A saved schedule.
+    pub async fn schedule(
+        &mut self,
+        config: &Config,
+        program_id: ProgramId,
+    ) -> Result<Option<RecordingSchedule>, StoreError> {
+        let db = self.records_database(config)?;
+        let key = to_key(program_id);
+        let data = db
+            .read(move |tx| {
+                select_with(
+                    tx,
+                    "SELECT data FROM schedules WHERE program_id = ?1",
+                    vec![key],
+                )
+            })
+            .await?;
+        Ok(parse(data).next())
     }
 
     /// The saved entries of the history which have not expired, oldest first.
@@ -664,6 +746,12 @@ fn import(
         insert.execute([name])?;
     }
     Ok(())
+}
+
+fn select_with(tx: &Transaction<'_>, sql: &str, values: Vec<i64>) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = tx.prepare(sql)?;
+    stmt.query_map(rusqlite::params_from_iter(values), |row| row.get(0))?
+        .collect()
 }
 
 fn select(tx: &Transaction<'_>, sql: &str) -> rusqlite::Result<Vec<String>> {

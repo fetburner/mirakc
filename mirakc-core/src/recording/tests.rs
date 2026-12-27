@@ -182,7 +182,11 @@ async fn test_requests_fail_if_schedules_cannot_be_saved() {
         assert_matches!(result, Ok(Err(Error::SaveFailed(_))));
 
         // Nothing has changed.
-        let schedules = manager.call(QueryRecordingSchedules).await.unwrap();
+        let schedules = manager
+            .call(QueryRecordingSchedules)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(schedules.len(), 2);
         let history = manager.call(QueryRecordingHistory).await.unwrap().unwrap();
         assert_eq!(history.len(), 1);
@@ -239,14 +243,19 @@ async fn test_retry_to_save_schedules() {
                 channel_types: vec![ChannelType::GR],
             })
             .await;
-        let schedules = manager.call(QueryRecordingSchedules).await.unwrap();
-        assert_eq!(schedules[0].state, RecordingScheduleState::Scheduled);
+        let schedules = manager
+            .call(QueryRecordingSchedules)
+            .await
+            .unwrap()
+            .unwrap();
+        // What has been saved is listed, not the change which is being retried.
+        assert_eq!(schedules[0].state, RecordingScheduleState::Waiting);
         assert_eq!(saved_state(&config).await, RecordingScheduleState::Waiting);
 
         repair_database(&config);
         tokio::time::sleep(std::time::Duration::from_secs(SAVE_RETRY_SECS + 1)).await;
         // Wait for the retry to be handled.
-        manager.call(QueryRecordingSchedules).await.unwrap();
+        let _ = manager.call(QueryRecordingSchedules).await.unwrap();
         assert_eq!(
             saved_state(&config).await,
             RecordingScheduleState::Scheduled
@@ -550,8 +559,8 @@ async fn test_requests_fail_if_database_cannot_be_opened() {
             })
             .await;
         assert_matches!(result, Ok(Err(Error::SaveFailed(_))));
-        let schedules = manager.call(QueryRecordingSchedules).await.unwrap();
-        assert!(schedules.is_empty());
+        let result = manager.call(QueryRecordingSchedules).await;
+        assert_matches!(result, Ok(Err(_)));
         // A history which cannot be read is not an empty history.
         let result = manager.call(QueryRecordingHistory).await;
         assert_matches!(result, Ok(Err(_)));
@@ -610,7 +619,11 @@ async fn test_recover_interrupted_recordings() {
     {
         let manager = system.spawn_actor(recording_manager!(config.clone())).await;
 
-        let schedules = manager.call(QueryRecordingSchedules).await.unwrap();
+        let schedules = manager
+            .call(QueryRecordingSchedules)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(schedules.len(), 1);
         assert_eq!(schedules[0].program.id, (0, 1, 3).into());
         assert_eq!(schedules[0].state, RecordingScheduleState::Rescheduling);
@@ -785,7 +798,11 @@ async fn test_events_are_sent_after_stopped_recording_is_saved() {
         assert_eq!(events.recv().await.unwrap(), "record-saved finished");
         assert_eq!(events.recv().await.unwrap(), "stopped");
 
-        let schedules = manager.call(QueryRecordingSchedules).await.unwrap();
+        let schedules = manager
+            .call(QueryRecordingSchedules)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(schedules.is_empty());
         let history = manager.call(QueryRecordingHistory).await.unwrap().unwrap();
         assert_eq!(history[0].state, RecordingScheduleState::Finished);
@@ -853,7 +870,11 @@ async fn test_manual_start_fails_if_record_cannot_be_saved() {
         {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        let schedules = manager.call(QueryRecordingSchedules).await.unwrap();
+        let schedules = manager
+            .call(QueryRecordingSchedules)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(schedules.is_empty());
         let history = manager.call(QueryRecordingHistory).await.unwrap().unwrap();
         assert!(history.is_empty());
@@ -890,7 +911,7 @@ async fn test_io_error_fails_recording() {
             os_error: None,
         };
         manager.emit(RecordingFailed { program_id, reason }).await;
-        manager.call(QueryRecordingSchedules).await.unwrap();
+        let _ = manager.call(QueryRecordingSchedules).await.unwrap();
         assert!(events.try_recv().is_err());
 
         let result = manager.call(StopRecording { program_id }).await;
@@ -975,8 +996,8 @@ fn test_rebuild_queue() {
 }
 
 #[allow(clippy::get_first)]
-#[test]
-fn test_query_schedules() {
+#[test(tokio::test)]
+async fn test_query_schedules() {
     let now = Jst::now();
 
     let temp_dir = TempDir::new().unwrap();
@@ -1031,7 +1052,8 @@ fn test_query_schedules() {
 
     assert_eq!(manager.schedules.len(), 5);
 
-    let schedules = manager.query_schedules();
+    manager.save().await.unwrap();
+    let schedules = manager.query_schedules().await.unwrap();
     assert_eq!(schedules.len(), 5);
     assert_matches!(schedules.get(0), Some(schedule) => {
         assert_eq!(schedule.program.id, (0, 1, 4).into());
@@ -1050,8 +1072,8 @@ fn test_query_schedules() {
     });
 }
 
-#[test]
-fn test_query_schedule() {
+#[test(tokio::test)]
+async fn test_query_schedule() {
     let now = Jst::now();
 
     let temp_dir = TempDir::new().unwrap();
@@ -1068,10 +1090,11 @@ fn test_query_schedule() {
     let result = manager.add_schedule(schedule);
     assert_matches!(result, Ok(()));
 
-    assert_matches!(manager.query_schedule((0, 1, 1).into()), Ok(schedule) => {
+    manager.save().await.unwrap();
+    assert_matches!(manager.query_schedule((0, 1, 1).into()).await, Ok(schedule) => {
         assert_eq!(schedule.program.id, (0, 1, 1).into());
     });
-    assert_matches!(manager.query_schedule((0, 1, 2).into()), Err(err) => {
+    assert_matches!(manager.query_schedule((0, 1, 2).into()).await, Err(err) => {
         assert_matches!(err, Error::ScheduleNotFound);
     });
 }
@@ -3297,7 +3320,7 @@ async fn test_sha256_of_removed_record_is_ignored() {
                 .await;
         }
         // Wait for them to be handled.
-        manager.call(QueryRecordingSchedules).await.unwrap();
+        let _ = manager.call(QueryRecordingSchedules).await.unwrap();
     }
     assert!(saved_record(&config, "removed").is_none());
 }
@@ -3711,4 +3734,44 @@ mockall::mock! {
     impl Emit<ContentSha256Calculated> for ContentSha256CalculatedValidator {
         async fn emit(&self, msg: ContentSha256Calculated);
     }
+}
+
+#[test(tokio::test)]
+async fn test_only_near_schedules_are_kept_in_memory() {
+    let now = Jst::now();
+
+    let temp_dir = TempDir::new().unwrap();
+    let config = config_for_test(temp_dir.path());
+    let schedule = |eid: u16, hours| {
+        recording_schedule!(
+            RecordingScheduleState::Scheduled,
+            program!((0, 1, eid), now + Duration::try_hours(hours).unwrap(), "1h"),
+            service!((0, 1), "sv", channel_gr!("ch", "ch")),
+            recording_options!(format!("{eid}.m2ts"), 0)
+        )
+    };
+
+    let mut manager = recording_manager!(config.clone());
+    manager.add_schedule(schedule(1, 1)).unwrap();
+    manager.add_schedule(schedule(2, 48)).unwrap();
+    manager.save().await.unwrap();
+    manager.rebuild_queue();
+    assert_eq!(manager.schedules.len(), 1);
+    assert_eq!(manager.query_schedules().await.unwrap().len(), 2);
+    assert_matches!(manager.query_schedule((0, 1, 2).into()).await, Ok(_));
+
+    // It's read when it comes near.
+    let later = now + Duration::try_hours(25).unwrap();
+    manager.fetch(Selection::Near(later)).await.unwrap();
+    assert_eq!(manager.schedules.len(), 2);
+
+    // The near one is recorded even if the database cannot be read.
+    manager.rebuild_queue();
+    connect_database(&config)
+        .execute_batch("DROP TABLE schedules")
+        .unwrap();
+    assert!(manager.fetch(Selection::Near(now)).await.is_err());
+    assert!(manager.query_schedules().await.is_err());
+    let program_ids = manager.dequeue_next_schedules(now + Duration::try_hours(1).unwrap());
+    assert_eq!(program_ids, [(0, 1, 1).into()]);
 }

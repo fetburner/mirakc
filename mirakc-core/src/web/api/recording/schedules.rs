@@ -26,7 +26,7 @@ where
     let mut results = vec![];
     let schedules = recording_manager
         .call(recording::QueryRecordingSchedules)
-        .await?;
+        .await??;
     for schedule in schedules.into_iter() {
         results.push(schedule.into());
     }

@@ -71,6 +71,7 @@ use sha256::CalculateSha256;
 use sha256::Sha256Calculator;
 use store::History;
 use store::Schedules;
+use store::Selection;
 use store::Store;
 use store::history_expiry;
 pub use store::make_database_path;
@@ -82,6 +83,7 @@ const EXIT_RETRY: i32 = 222;
 const PREP_SECS: i64 = 15;
 const MAX_DELAY_HOURS: i64 = 15;
 const MAX_HISTORY_RETAIN_HOURS: i64 = 72;
+const LOAD_INTERVAL_SECS: u64 = 3600;
 const SAVE_RETRY_SECS: u64 = 10;
 
 pub struct RecordingManager<T, E, O> {
@@ -160,8 +162,19 @@ impl<T, E, O> RecordingManager<T, E, O> {
 }
 
 impl<T, E, O> RecordingManager<T, E, O> {
+    // Reads some of the schedules which are only in the database into memory.
+    async fn fetch(&mut self, selection: Selection) -> Result<(), Error> {
+        self.store
+            .load(&self.config, &mut self.schedules, selection)
+            .await
+            .map_err(|err| {
+                tracing::error!(%err, "Failed to read schedules");
+                Error::SaveFailed("schedules and records")
+            })
+    }
+
     async fn load_schedules(&mut self) {
-        let result = self.store.load(&self.config, &mut self.schedules).await;
+        let result = self.fetch(Selection::Near(Jst::now())).await;
         match result {
             Ok(_) => tracing::info!(schedules.len = self.schedules.len(), "Loaded schedules",),
             Err(err) => tracing::error!(%err, "Failed to load schedules"),
@@ -388,6 +401,9 @@ impl<T, E, O> RecordingManager<T, E, O> {
     }
 
     fn rebuild_queue(&mut self) {
+        if make_database_path(&self.config).is_some() {
+            self.schedules.evict(Jst::now());
+        }
         self.queue.clear();
         let schedules = self
             .schedules
@@ -409,12 +425,14 @@ impl<T, E, O> RecordingManager<T, E, O> {
         if let Some(token) = self.timer_token.take() {
             token.cancel();
         }
+        // Wakes up at least this often to read the schedules which have come near.
+        let mut duration = std::time::Duration::from_secs(LOAD_INTERVAL_SECS);
         if let Some(schedule) = self.queue.peek() {
             let expires_at = schedule.start_at - Duration::try_seconds(PREP_SECS).unwrap();
-            let duration = match (expires_at - Jst::now()).to_std() {
-                Ok(duration) => {
+            match (expires_at - Jst::now()).to_std() {
+                Ok(until) => {
                     tracing::debug!(%expires_at, "Set timer");
-                    duration
+                    duration = duration.min(until);
                 }
                 Err(_) => {
                     tracing::warn!(
@@ -422,16 +440,16 @@ impl<T, E, O> RecordingManager<T, E, O> {
                         "Preparation time too short, \
                          the beginning of some programs may not be recorded",
                     );
-                    std::time::Duration::ZERO
+                    duration = std::time::Duration::ZERO;
                 }
-            };
-            let emitter = ctx.emitter();
-            let (_, token) = ctx.spawn_task(async move {
-                tokio::time::sleep(duration).await;
-                emitter.emit(ProcessRecording).await;
-            });
-            self.timer_token = Some(token);
+            }
         }
+        let emitter = ctx.emitter();
+        let (_, token) = ctx.spawn_task(async move {
+            tokio::time::sleep(duration).await;
+            emitter.emit(ProcessRecording).await;
+        });
+        self.timer_token = Some(token);
     }
 
     // The record is written by `commit()`, and `recording.record-saved` is sent after that.
@@ -744,7 +762,7 @@ where
 // query recording schedules
 
 #[derive(Message)]
-#[reply(Vec<RecordingSchedule>)]
+#[reply(Result<Vec<RecordingSchedule>, Error>)]
 pub struct QueryRecordingSchedules;
 
 #[async_trait]
@@ -768,29 +786,19 @@ where
         _ctx: &mut Context<Self>,
     ) -> <QueryRecordingSchedules as Message>::Reply {
         tracing::debug!(msg.name = "QueryRecordingSchedules");
-        self.query_schedules()
+        self.query_schedules().await
     }
 }
 
 impl<T, E, O> RecordingManager<T, E, O> {
-    fn query_schedules(&self) -> Vec<RecordingSchedule> {
-        self.schedules
-            .values()
-            .sorted_by(|s1, s2| {
-                let e1 = QueueItem {
-                    program_id: s1.program.id,
-                    start_at: s1.program.start_at.unwrap(),
-                    priority: s1.options.priority,
-                };
-                let e2 = QueueItem {
-                    program_id: s2.program.id,
-                    start_at: s2.program.start_at.unwrap(),
-                    priority: s2.options.priority,
-                };
-                e1.cmp(&e2).reverse()
-            })
-            .cloned()
-            .collect_vec()
+    // Returns what has been saved.
+    async fn query_schedules(&mut self) -> Result<Vec<RecordingSchedule>, Error> {
+        let schedules = self
+            .store
+            .schedules(&self.config)
+            .await
+            .map_err(std::io::Error::other)?;
+        Ok(schedules)
     }
 }
 
@@ -823,15 +831,16 @@ where
         _ctx: &mut Context<Self>,
     ) -> <QueryRecordingSchedule as Message>::Reply {
         tracing::debug!(msg.name = "QueryRecordingSchedule", %msg.program_id);
-        self.query_schedule(msg.program_id)
+        self.query_schedule(msg.program_id).await
     }
 }
 
 impl<T, E, O> RecordingManager<T, E, O> {
-    fn query_schedule(&self, program_id: ProgramId) -> Result<RecordingSchedule, Error> {
-        self.schedules
-            .get(&program_id)
-            .cloned()
+    async fn query_schedule(&mut self, program_id: ProgramId) -> Result<RecordingSchedule, Error> {
+        self.store
+            .schedule(&self.config, program_id)
+            .await
+            .map_err(std::io::Error::other)?
             .ok_or(Error::ScheduleNotFound)
     }
 }
@@ -874,6 +883,7 @@ where
             ?msg.schedule.options.post_filters,
         );
         let program_id = msg.schedule.program.id;
+        self.fetch(Selection::Program(program_id)).await?;
         self.add_schedule(msg.schedule)?;
         if let Err(err) = self.save().await {
             self.schedules.remove(&program_id);
@@ -889,7 +899,7 @@ where
         }
         self.rebuild_queue();
         self.set_timer(ctx);
-        self.query_schedule(program_id)
+        self.query_schedule(program_id).await
     }
 }
 
@@ -906,15 +916,17 @@ where
                 if let Some(program) = onair_program.current {
                     // The start time in EIT[p/f] may be undefined.
                     if program.start_at.is_some() {
-                        updated |= self.schedules.contains_key(&program.id);
+                        let program_id = program.id;
                         self.update_schedule_by_onair_program(program).await;
+                        updated |= self.schedules.contains_key(&program_id);
                     }
                 }
                 if let Some(program) = onair_program.next {
                     // The start time in EIT[p/f] may be undefined.
                     if program.start_at.is_some() {
-                        updated |= self.schedules.contains_key(&program.id);
+                        let program_id = program.id;
                         self.update_schedule_by_onair_program(program).await;
+                        updated |= self.schedules.contains_key(&program_id);
                     }
                 }
             }
@@ -986,6 +998,7 @@ where
     ) -> <RemoveRecordingSchedule as Message>::Reply {
         tracing::debug!(msg.name = "RemoveRecordingSchedule", %msg.program_id);
         let program_id = msg.program_id;
+        self.fetch(Selection::Program(program_id)).await?;
         match self.schedules.remove(&program_id) {
             Some(schedule) => {
                 if let Err(err) = self.save().await {
@@ -1080,6 +1093,7 @@ where
         ctx: &mut Context<Self>,
     ) -> <RemoveRecordingSchedules as Message>::Reply {
         tracing::debug!(msg.name = "RemoveRecordingSchedules", ?msg.target);
+        self.fetch(Selection::All).await?;
         let removed = self.remove_schedules(msg.target, Jst::now());
         if let Err(err) = self.save().await {
             for schedule in removed.into_iter() {
@@ -1350,6 +1364,7 @@ where
         if self.recorders.contains_key(&program_id) {
             return Err(Error::AlreadyExists);
         }
+        self.fetch(Selection::Program(program_id)).await?;
         self.add_schedule(msg.schedule)?;
         // Don't start recording unless the schedule is saved.
         if let Err(err) = self.save().await {
@@ -1505,6 +1520,10 @@ where
         let now = Jst::now();
 
         let mut changed = false;
+
+        if self.fetch(Selection::Near(now)).await.is_ok() {
+            self.rebuild_queue();
+        }
 
         if self.maintain_schedules(now).await {
             self.rebuild_queue();
@@ -2779,9 +2798,9 @@ where
         let changed = self.handle_tuner_available(&msg.channel_types);
         if changed {
             self.commit_or_retry(ctx).await;
-            self.rebuild_queue();
-            self.set_timer(ctx);
         }
+        self.rebuild_queue();
+        self.set_timer(ctx);
     }
 }
 
@@ -2830,9 +2849,9 @@ where
         let changed = self.update_schedules_by_epg_services(&msg.services).await;
         if changed {
             self.commit_or_retry(ctx).await;
-            self.rebuild_queue();
-            self.set_timer(ctx);
         }
+        self.rebuild_queue();
+        self.set_timer(ctx);
     }
 }
 
@@ -2844,6 +2863,7 @@ impl<T, E, O> RecordingManager<T, E, O> {
         let mut changed = false;
         let mut removed = vec![];
         self.listed_services.extend(services.keys().copied());
+        let _ = self.fetch(Selection::All).await;
         for program_id in self.schedules.keys().copied().collect_vec() {
             let schedule = &self.schedules[&program_id];
             if schedule.is_recording() {
@@ -2907,9 +2927,9 @@ where
             .await;
         if changed {
             self.commit_or_retry(ctx).await;
-            self.rebuild_queue();
-            self.set_timer(ctx);
         }
+        self.rebuild_queue();
+        self.set_timer(ctx);
     }
 }
 
@@ -2924,6 +2944,7 @@ where
     ) -> bool {
         // Reading the programs of a service may be costly.
         // Only the programs of the schedules are read, which may be costly.
+        let _ = self.fetch(Selection::Service(service_id)).await;
         let program_ids = self
             .schedules
             .iter()
@@ -3057,9 +3078,9 @@ where
 
         if changed || !self.pending_events.is_empty() {
             self.commit_or_retry(ctx).await;
-            self.rebuild_queue();
-            self.set_timer(ctx);
         }
+        self.rebuild_queue();
+        self.set_timer(ctx);
     }
 }
 
@@ -3070,6 +3091,9 @@ impl<T, E, O> RecordingManager<T, E, O> {
 
         let mut rescheduled = false;
         let mut back_to_queue = false;
+
+        // It may be far from now in the database, and moved to now.
+        let _ = self.fetch(Selection::Program(program.id)).await;
 
         if let Some(schedule) = self.schedules.get_mut(&program.id) {
             match schedule.state {

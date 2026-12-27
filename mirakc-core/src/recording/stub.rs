@@ -65,7 +65,7 @@ impl Call<QueryRecordingSchedules> for RecordingManagerStub {
         &self,
         _msg: QueryRecordingSchedules,
     ) -> actlet::Result<<QueryRecordingSchedules as Message>::Reply> {
-        Ok(vec![])
+        Ok(Ok(vec![]))
     }
 }
 

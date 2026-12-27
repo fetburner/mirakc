@@ -187,6 +187,16 @@ pub struct ProgramId(u64);
 impl ProgramId {
     const MAGIC_NUMBER: u64 = 100_000;
 
+    /// The smallest ID of the programs of a service.
+    pub(crate) fn first_of(service_id: ServiceId) -> Self {
+        ProgramId(service_id.value() * Self::MAGIC_NUMBER)
+    }
+
+    /// The largest ID of the programs of a service.
+    pub(crate) fn last_of(service_id: ServiceId) -> Self {
+        ProgramId(service_id.value() * Self::MAGIC_NUMBER + Self::MAGIC_NUMBER - 1)
+    }
+
     pub fn new(nid: Nid, sid: Sid, eid: Eid) -> Self {
         // An unique identifier compatible with Mirakurun.
         // See src/Mirakurun/ProgramItem.ts#L28 in Chinachu/Mirakurun.
