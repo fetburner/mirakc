@@ -519,6 +519,13 @@ rokuban は history を読んでいない。失敗した予約はすぐ history 
 取り込みは作っていない。条件、全結果、判定、残っていることは
 [`bench/results/84/README.md`](../bench/results/84/README.md) にある。
 
+## TS の配信バッファ（#85、SQLite は使わない）
+
+[#85](https://github.com/fetburner/mirakc/issues/85) で、配信キューのメモリと録画の欠落を測った。
+受信の遅い Web のクライアントがいると、同じチューナーの録画の TS が欠落することが分かった
+（`main` で再現）。直す案では欠落しない。キューの大きさと構造は変えない案とする。条件、結果、直す案は
+[`bench/results/85/README.md`](../bench/results/85/README.md) にある。
+
 ## 常駐するデータの追加の検証（#86、#87、#88）
 
 | 対象 | 測った量 | 案 |
