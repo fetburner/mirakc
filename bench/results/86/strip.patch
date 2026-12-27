@@ -1,0 +1,73 @@
+diff --git a/mirakc-core/src/recording/mod.rs b/mirakc-core/src/recording/mod.rs
+index a5cf1f0b..eca1621c 100644
+--- a/mirakc-core/src/recording/mod.rs
++++ b/mirakc-core/src/recording/mod.rs
+@@ -3005,6 +3005,7 @@ where
+                         schedule.state = RecordingScheduleState::Scheduled;
+                     }
+                     schedule.program = program.clone();
++                    strip_for_measurement(&mut schedule.program);
+                     changed = true;
+                 }
+             }
+@@ -3094,6 +3095,7 @@ impl<T, E, O> RecordingManager<T, E, O> {
+                     rescheduled = schedule.program.start_at != program.start_at;
+                     back_to_queue = !schedule.is_ready_for_recording();
+                     schedule.program = (*program).clone();
++                    strip_for_measurement(&mut schedule.program);
+                     schedule.state = Tracking;
+                     tracing::info!(
+                         %schedule.program.id,
+@@ -3103,9 +3105,11 @@ impl<T, E, O> RecordingManager<T, E, O> {
+                 Tracking => {
+                     rescheduled = schedule.program.start_at != program.start_at;
+                     schedule.program = (*program).clone();
++                    strip_for_measurement(&mut schedule.program);
+                 }
+                 Recording => {
+                     schedule.program = (*program).clone();
++                    strip_for_measurement(&mut schedule.program);
+                     // There is no recorder while the final record is being saved.
+                     if self.recorders.contains_key(&program.id) {
+                         self.update_record(program.id).await;
+@@ -3625,3 +3629,13 @@ fn content_size(config: &Config, record: &Record) -> Option<u64> {
+             .unwrap_or(0)
+     })
+ }
++
++// Measurement only: what a compact model could leave out, not to be merged.
++fn strip_for_measurement(program: &mut EpgProgram) {
++    program.description = None;
++    program.extended = None;
++    program.video = None;
++    program.audios = Default::default();
++    program.genres = None;
++    program.name = None;
++}
+diff --git a/mirakc-core/src/recording/store.rs b/mirakc-core/src/recording/store.rs
+index 8d166790..abe60b2b 100644
+--- a/mirakc-core/src/recording/store.rs
++++ b/mirakc-core/src/recording/store.rs
+@@ -202,10 +202,20 @@ impl Store {
+             }
+         };
+ 
++        // Measurement only: what a compact model could leave out, not to be merged.
++        let strip = |mut schedule: RecordingSchedule| {
++            schedule.program.description = None;
++            schedule.program.extended = None;
++            schedule.program.video = None;
++            schedule.program.audios = Default::default();
++            schedule.program.genres = None;
++            schedule.program.name = None;
++            schedule
++        };
+         for schedule in parse(saved_schedules) {
+-            schedules.insert_saved(schedule);
++            schedules.insert_saved(strip(schedule));
+         }
+-        history.entries.extend(parse(saved_history));
++        history.entries.extend(parse(saved_history).map(strip));
+         Ok(())
+     }
+ 

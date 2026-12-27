@@ -1,0 +1,12 @@
+{"schedules": 0, "history": 0, "round": 0, "idle_pss_mib": 26.16, "list_p50_ms": 0.2, "list_bytes": 2, "peak_rss_mib": 38.69}
+{"schedules": 95, "history": 5, "round": 0, "idle_pss_mib": 27.41, "list_p50_ms": 0.6, "list_bytes": 128967, "peak_rss_mib": 40.31}
+{"schedules": 950, "history": 50, "round": 0, "idle_pss_mib": 38.44, "list_p50_ms": 4.1, "list_bytes": 1284504, "peak_rss_mib": 52.44}
+{"schedules": 9500, "history": 500, "round": 0, "idle_pss_mib": 101.45, "list_p50_ms": 48.8, "list_bytes": 12909843, "peak_rss_mib": 154.64}
+{"schedules": 0, "history": 0, "round": 1, "idle_pss_mib": 26.3, "list_p50_ms": 0.2, "list_bytes": 2, "peak_rss_mib": 38.71}
+{"schedules": 95, "history": 5, "round": 1, "idle_pss_mib": 27.46, "list_p50_ms": 0.7, "list_bytes": 128967, "peak_rss_mib": 40.4}
+{"schedules": 950, "history": 50, "round": 1, "idle_pss_mib": 38.66, "list_p50_ms": 3.9, "list_bytes": 1284504, "peak_rss_mib": 52.34}
+{"schedules": 9500, "history": 500, "round": 1, "idle_pss_mib": 102.06, "list_p50_ms": 43.2, "list_bytes": 12909843, "peak_rss_mib": 140.11}
+{"schedules": 0, "history": 0, "round": 2, "idle_pss_mib": 26.33, "list_p50_ms": 0.2, "list_bytes": 2, "peak_rss_mib": 38.79}
+{"schedules": 95, "history": 5, "round": 2, "idle_pss_mib": 27.56, "list_p50_ms": 0.8, "list_bytes": 128577, "peak_rss_mib": 40.54}
+{"schedules": 950, "history": 50, "round": 2, "idle_pss_mib": 37.92, "list_p50_ms": 4.1, "list_bytes": 1287650, "peak_rss_mib": 52.55}
+{"schedules": 9500, "history": 500, "round": 2, "idle_pss_mib": 102.59, "list_p50_ms": 48.3, "list_bytes": 12940300, "peak_rss_mib": 141.33}
