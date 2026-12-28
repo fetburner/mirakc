@@ -63,7 +63,7 @@ x86_64 のコンテナ、release ビルド。今と PoC を交互に 3 回、1 �
 ### 作るときに分かったこと
 
 - 番組の JSON は、`audios` が `HashMap` なので同じ値でも同じ文字列にならなかった。`BTreeMap` に
-  変えた。API の `audios` の順は、今は起動ごとに変わりうるが、PoC では `component_tag` の順になる。
+  変えた。API の `audios` の順は、今は決まっていないが、PoC では `component_tag` の順になる。
 - 最初は `RETURNING` で書いた行を知る形にした。変更なしと 1% の変更で今より 2 割以上遅く、
   書いた行の数を見る形に変えた。
 
