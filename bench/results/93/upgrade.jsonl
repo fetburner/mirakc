@@ -1,0 +1,1 @@
+{"upgrade_data_ready_ms": 857.6034409998101, "same_responses": {"/api/services": true, "/api/channels": true, "/api/programs": true}, "state": [4, "ok", 0, 4671, 17045], "kills": 20, "killed_at_version_3": 3, "killed_with_some_programs": 7, "failures": []}
