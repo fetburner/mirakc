@@ -372,25 +372,24 @@ fn to_sql_error(err: serde_json::Error) -> rusqlite::Error {
 // Only the programs which differ from the saved ones are written.  SQLite compares them, so their
 // JSON must not depend on anything but their values.
 fn write_programs(tx: &Transaction<'_>, schedule: &EpgSchedule) -> rusqlite::Result<()> {
-    // A row is returned only if it has been written.
     let mut upsert = tx.prepare(
         "INSERT INTO programs (program_id, service_id, seq, data, api) \
          VALUES (?1, ?2, ?3, ?4, '') \
          ON CONFLICT DO UPDATE SET seq = excluded.seq, data = excluded.data \
-         WHERE seq != excluded.seq OR data != excluded.data \
-         RETURNING program_id",
+         WHERE seq != excluded.seq OR data != excluded.data",
     )?;
     let mut set_api = tx.prepare("UPDATE programs SET api = ?2 WHERE program_id = ?1")?;
     for (seq, program) in schedule.programs.values().enumerate() {
         let program_id = program.id.value() as i64;
         let data = serde_json::to_string(program).map_err(to_sql_error)?;
-        let written = upsert.exists(params![
+        // The number of the rows which have been written.
+        let written = upsert.execute(params![
             program_id,
             schedule.service_id.value() as i64,
             seq as i64,
             data,
         ])?;
-        if written {
+        if written > 0 {
             let api = program_json(program).map_err(to_sql_error)?;
             let api = String::from_utf8(api).expect("JSON is UTF-8");
             set_api.execute(params![program_id, api])?;
