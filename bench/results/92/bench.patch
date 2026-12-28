@@ -1,0 +1,173 @@
+diff --git a/mirakc-core/src/epg/store.rs b/mirakc-core/src/epg/store.rs
+index 58a4acc5..9193b9b0 100644
+--- a/mirakc-core/src/epg/store.rs
++++ b/mirakc-core/src/epg/store.rs
+@@ -440,3 +440,168 @@ fn migrate(conn: &mut Connection) -> Result<()> {
+     tx.commit()?;
+     Ok(())
+ }
++
++// Measures the saving of the programs for #92.  It's added only while it's measured.
++//
++//     SCHEDULES_JSON=... cargo test --release -p mirakc-core bench_save_programs -- \
++//         --ignored --nocapture
++#[cfg(test)]
++mod bench {
++    use std::alloc::GlobalAlloc;
++    use std::alloc::Layout;
++    use std::alloc::System;
++    use std::sync::atomic::AtomicUsize;
++    use std::sync::atomic::Ordering::SeqCst;
++    use std::time::Instant;
++
++    use super::*;
++
++    struct Counting;
++
++    static CURRENT: AtomicUsize = AtomicUsize::new(0);
++    static PEAK: AtomicUsize = AtomicUsize::new(0);
++
++    unsafe impl GlobalAlloc for Counting {
++        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
++            let current = CURRENT.fetch_add(layout.size(), SeqCst) + layout.size();
++            PEAK.fetch_max(current, SeqCst);
++            unsafe { System.alloc(layout) }
++        }
++
++        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
++            CURRENT.fetch_sub(layout.size(), SeqCst);
++            unsafe { System.dealloc(ptr, layout) }
++        }
++    }
++
++    #[global_allocator]
++    static ALLOCATOR: Counting = Counting;
++
++    fn cpu_ms() -> f64 {
++        let mut time = libc::timespec {
++            tv_sec: 0,
++            tv_nsec: 0,
++        };
++        unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut time) };
++        time.tv_sec as f64 * 1000.0 + time.tv_nsec as f64 / 1e6
++    }
++
++    fn written_bytes() -> u64 {
++        let io = std::fs::read_to_string("/proc/self/io").unwrap();
++        let line = io.lines().find(|line| line.starts_with("wchar:")).unwrap();
++        line.split_whitespace().nth(1).unwrap().parse().unwrap()
++    }
++
++    type Schedules = Vec<(ServiceId, Arc<EpgSchedule>)>;
++
++    // The programs are made from the sections as at each collection.
++    fn collect(
++        source: &Schedules,
++        change: impl Fn(&mut IndexMap<Eid, EpgProgram>),
++    ) -> Schedules {
++        source
++            .iter()
++            .map(|(service_id, schedule)| {
++                let mut schedule = schedule.clone();
++                let sched = Arc::make_mut(&mut schedule);
++                sched.collect_programs();
++                change(Arc::make_mut(&mut sched.programs));
++                (*service_id, schedule)
++            })
++            .collect()
++    }
++
++    fn rename(programs: &mut IndexMap<Eid, EpgProgram>, every: usize) {
++        for program in programs.values_mut().step_by(every) {
++            program.name = Some(format!("{}!", program.name.as_deref().unwrap_or("")));
++        }
++    }
++
++    // One transaction for each service, as after each collection.
++    async fn save(store: &Store, schedules: &Schedules) -> [f64; 6] {
++        let (mut wall, mut max_wall, mut rust, mut sqlite) = (0.0, 0.0f64, 0, 0);
++        let bytes = written_bytes();
++        let cpu = cpu_ms();
++        for (service_id, schedule) in schedules {
++            let map = HashMap::from([(*service_id, schedule.clone())]);
++            let ids = HashSet::from([*service_id]);
++            let rust_before = CURRENT.load(SeqCst);
++            PEAK.store(rust_before, SeqCst);
++            let sqlite_before = unsafe {
++                rusqlite::ffi::sqlite3_memory_highwater(1);
++                rusqlite::ffi::sqlite3_memory_used()
++            };
++            let started = Instant::now();
++            store.save(map, Vec::new(), Vec::new(), ids).await.unwrap();
++            let elapsed = started.elapsed().as_secs_f64() * 1000.0;
++            wall += elapsed;
++            max_wall = max_wall.max(elapsed);
++            rust = rust.max(PEAK.load(SeqCst) - rust_before);
++            let highwater = unsafe { rusqlite::ffi::sqlite3_memory_highwater(0) };
++            sqlite = sqlite.max(highwater - sqlite_before);
++        }
++        [
++            wall,
++            cpu_ms() - cpu,
++            max_wall,
++            rust as f64 / 1024.0,
++            sqlite as f64 / 1024.0,
++            (written_bytes() - bytes) as f64 / 1024.0,
++        ]
++    }
++
++    #[test_log::test(tokio::test)]
++    #[ignore]
++    async fn bench_save_programs() {
++        let path = std::env::var("SCHEDULES_JSON").unwrap();
++        let reader = std::io::BufReader::new(std::fs::File::open(path).unwrap());
++        let source: Schedules = serde_json::from_reader(reader).unwrap();
++        let config = crate::config::Config::default().epg.sqlite;
++        let temp_dir = tempfile::TempDir::new().unwrap();
++        let original = collect(&source, |_| ());
++        let programs: usize = original.iter().map(|(_, s)| s.programs.len()).sum();
++        let audios = original
++            .iter()
++            .flat_map(|(_, s)| s.programs.values())
++            .filter(|program| program.audios.len() > 1)
++            .count();
++        println!(
++            "services={} programs={programs} with_2_or_more_audios={audios}",
++            original.len()
++        );
++
++        for scenario in ["initial", "noop", "change-1%", "reorder", "change-all"] {
++            let mut runs = vec![];
++            for run in 0..7 {
++                let path = temp_dir.path().join(format!("{scenario}-{run}.sqlite3"));
++                let store = Store::open(&path, &config).unwrap();
++                if scenario != "initial" {
++                    save(&store, &original).await;
++                }
++                let schedules = match scenario {
++                    "change-1%" => collect(&source, |programs| rename(programs, 100)),
++                    "reorder" => collect(&source, |programs| programs.reverse()),
++                    "change-all" => collect(&source, |programs| rename(programs, 1)),
++                    _ => collect(&source, |_| ()),
++                };
++                runs.push(save(&store, &schedules).await);
++            }
++            let median = |i: usize| {
++                let mut values: Vec<f64> = runs.iter().map(|run| run[i]).collect();
++                values.sort_by(f64::total_cmp);
++                values[values.len() / 2]
++            };
++            println!(
++                "{{\"scenario\": \"{scenario}\", \"wall_ms\": {:.1}, \"cpu_ms\": {:.1}, \
++                 \"max_transaction_ms\": {:.2}, \"rust_peak_kib\": {:.0}, \
++                 \"sqlite_peak_kib\": {:.0}, \"written_kib\": {:.0}}}",
++                median(0),
++                median(1),
++                median(2),
++                median(3),
++                median(4),
++                median(5),
++            );
++        }
++    }
++}

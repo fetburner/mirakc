@@ -1,0 +1,24 @@
+{
+ "trial-sqlite": {
+  "store.rs": {
+   "branches": 95,
+   "cognitive": 49
+  },
+  "write_programs": {
+   "branches": 18,
+   "cognitive": 9,
+   "lines": 40
+  }
+ },
+ "poc": {
+  "store.rs": {
+   "branches": 87,
+   "cognitive": 43
+  },
+  "write_programs": {
+   "branches": 10,
+   "cognitive": 3,
+   "lines": 36
+  }
+ }
+}
