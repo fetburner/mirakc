@@ -1,6 +1,9 @@
 //! Keeps the EIT sections in a database for the configuration C of the evaluation, see
 //! docs/sqlite-evaluation.md.
 //!
+//! The services and the clocks are also kept here, and the other rows refer to the services, so that
+//! SQLite removes them with the service.
+//!
 //! A row holds a segment, which is 3 hours of a service, and only the segments which have been
 //! changed are written.  The sections of a service are read into memory only while they are
 //! collected.  The programs made from them are kept in another table and read at every query.
@@ -22,7 +25,9 @@ use rusqlite::params;
 use super::EpgProgram;
 use super::EpgSchedule;
 use super::EpgSegment;
+use super::EpgService;
 use crate::config::SqliteConfig;
+use crate::models::Clock;
 use crate::models::Eid;
 use crate::models::MirakurunProgram;
 use crate::models::ProgramId;
@@ -32,16 +37,32 @@ use crate::sqlite::Error;
 use crate::sqlite::Result;
 
 /// Stored in `PRAGMA user_version`.
-const VERSION: i64 = 3;
+const VERSION: i64 = 4;
 
-const SCHEMA: &str = "
+// Added in the version 4.  `seq` is the order of the services.
+const SERVICES_SCHEMA: &str = "
+CREATE TABLE services (
+    service_id INTEGER PRIMARY KEY,
+    seq INTEGER NOT NULL,
+    data TEXT NOT NULL
+) STRICT;
+CREATE TABLE clocks (
+    service_id INTEGER PRIMARY KEY REFERENCES services ON DELETE CASCADE,
+    data TEXT NOT NULL
+) STRICT;
+";
+
+const SEGMENTS_SCHEMA: &str = "
 CREATE TABLE segments (
-    service_id INTEGER NOT NULL,
+    service_id INTEGER NOT NULL REFERENCES services ON DELETE CASCADE,
     unit INTEGER NOT NULL,
     segment INTEGER NOT NULL,
     data TEXT NOT NULL,
     PRIMARY KEY (service_id, unit, segment)
 ) STRICT;
+";
+
+const META_SCHEMA: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY) STRICT;
 ";
 
@@ -51,7 +72,7 @@ CREATE TABLE meta (key TEXT PRIMARY KEY) STRICT;
 const PROGRAMS_SCHEMA: &str = "
 CREATE TABLE programs (
     program_id INTEGER PRIMARY KEY,
-    service_id INTEGER NOT NULL,
+    service_id INTEGER NOT NULL REFERENCES services ON DELETE CASCADE,
     seq INTEGER NOT NULL,
     data TEXT NOT NULL,
     api TEXT NOT NULL
@@ -66,12 +87,11 @@ pub(super) struct SegmentKey {
     pub segment: usize,
 }
 
-/// What has not been saved yet.
-#[derive(Default)]
-pub(super) struct Changes {
-    pub segments: HashSet<SegmentKey>,
-    /// Services whose rows are removed before the segments are written.
-    pub removed: HashSet<ServiceId>,
+/// The services and their clocks, as they are in memory.
+#[derive(Clone)]
+pub(super) struct Services {
+    pub services: Arc<IndexMap<ServiceId, EpgService>>,
+    pub clocks: Arc<HashMap<ServiceId, Clock>>,
 }
 
 #[derive(Clone)]
@@ -106,6 +126,54 @@ impl Store {
                     )
                     .optional()?;
                 Ok(row.is_some())
+            })
+            .await
+    }
+
+    /// The services in their order and their clocks.  `None` if `services.json` has not been
+    /// imported yet.  Broken rows are ignored.
+    pub async fn load_services(&self) -> Result<Option<Services>> {
+        self.db
+            .read(|tx| {
+                let imported = tx
+                    .query_row(
+                        "SELECT key FROM meta WHERE key = 'services'",
+                        [],
+                        |_| Ok(()),
+                    )
+                    .optional()?;
+                if imported.is_none() {
+                    return Ok(None);
+                }
+                let services: IndexMap<ServiceId, EpgService> =
+                    read_rows(tx, "SELECT service_id, data FROM services ORDER BY seq")?;
+                let clocks: HashMap<ServiceId, Clock> =
+                    read_rows(tx, "SELECT service_id, data FROM clocks")?;
+                Ok(Some(Services {
+                    services: Arc::new(services),
+                    clocks: Arc::new(clocks),
+                }))
+            })
+            .await
+    }
+
+    /// Makes the services and the clocks in the database the same as `services`.  The rows of the
+    /// removed services are removed with them.
+    pub async fn save_services(&self, services: Services) -> Result<()> {
+        self.db.write(move |tx| write_services(tx, &services)).await
+    }
+
+    /// Like [`Store::save_services`] for `services.json` and `clocks.json`, or for nothing.
+    pub async fn import_services(&self, services: Services) -> Result<()> {
+        self.db
+            .write(move |tx| {
+                write_services(tx, &services)?;
+                // Rows made by an older version may refer to no service.
+                tx.execute_batch(
+                    "DELETE FROM segments WHERE service_id NOT IN (SELECT service_id FROM services);
+                     DELETE FROM programs WHERE service_id NOT IN (SELECT service_id FROM services);
+                     INSERT OR IGNORE INTO meta (key) VALUES ('services');",
+                )
             })
             .await
     }
@@ -271,25 +339,21 @@ impl Store {
             .await
     }
 
-    /// Writes the changed segments of `schedules` and the programs of the services in
+    /// Writes `services`, the changed segments of `schedules` and the programs of the services in
     /// `write_programs_of` in one transaction, and marks the database as imported.  Segments of
     /// the services which are not in `schedules` are ignored.
     pub async fn save(
         &self,
+        services: Services,
         schedules: HashMap<ServiceId, Arc<EpgSchedule>>,
         segments: Vec<SegmentKey>,
-        removed: Vec<ServiceId>,
         write_programs_of: HashSet<ServiceId>,
     ) -> Result<()> {
         self.db
             .write(move |tx| {
-                let mut delete = tx.prepare("DELETE FROM segments WHERE service_id = ?1")?;
-                let mut delete_programs =
-                    tx.prepare("DELETE FROM programs WHERE service_id = ?1")?;
-                for service_id in removed.iter() {
-                    delete.execute([service_id.value() as i64])?;
-                    delete_programs.execute([service_id.value() as i64])?;
-                }
+                // They have to be there before the rows which refer to them, and saving them may
+                // have failed.
+                write_services(tx, &services)?;
                 for schedule in schedules
                     .values()
                     .filter(|schedule| write_programs_of.contains(&schedule.service_id))
@@ -323,6 +387,65 @@ impl Store {
             })
             .await
     }
+}
+
+fn read_rows<T, C>(tx: &Transaction<'_>, sql: &str) -> rusqlite::Result<C>
+where
+    T: serde::de::DeserializeOwned,
+    C: Default + Extend<(ServiceId, T)>,
+{
+    let mut stmt = tx.prepare(sql)?;
+    let mut rows = stmt.query([])?;
+    let mut items = C::default();
+    while let Some(row) = rows.next()? {
+        let service_id = ServiceId::from(row.get::<_, i64>(0)? as u64);
+        match serde_json::from_str(row.get_ref(1)?.as_str()?) {
+            Ok(item) => items.extend([(service_id, item)]),
+            Err(err) => tracing::warn!(%err, %service_id, "Ignore a broken row"),
+        }
+    }
+    Ok(items)
+}
+
+// Only the rows which differ are written.
+fn write_services(tx: &Transaction<'_>, services: &Services) -> rusqlite::Result<()> {
+    delete_others(tx, "services", services.services.keys())?;
+    let mut upsert = tx.prepare(
+        "INSERT INTO services (service_id, seq, data) VALUES (?1, ?2, ?3) \
+         ON CONFLICT DO UPDATE SET seq = excluded.seq, data = excluded.data \
+         WHERE seq != excluded.seq OR data != excluded.data",
+    )?;
+    for (seq, (service_id, service)) in services.services.iter().enumerate() {
+        let data = serde_json::to_string(service).map_err(to_sql_error)?;
+        upsert.execute(params![service_id.value() as i64, seq as i64, data])?;
+    }
+
+    delete_others(tx, "clocks", services.clocks.keys())?;
+    // The clocks may include those of services which have not been scanned.
+    let mut upsert = tx.prepare(
+        "INSERT INTO clocks (service_id, data) \
+         SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM services WHERE service_id = ?1) \
+         ON CONFLICT DO UPDATE SET data = excluded.data WHERE data != excluded.data",
+    )?;
+    for (service_id, clock) in services.clocks.iter() {
+        let data = serde_json::to_string(clock).map_err(to_sql_error)?;
+        upsert.execute(params![service_id.value() as i64, data])?;
+    }
+    Ok(())
+}
+
+fn delete_others<'a>(
+    tx: &Transaction<'_>,
+    table: &str,
+    service_ids: impl Iterator<Item = &'a ServiceId>,
+) -> rusqlite::Result<()> {
+    let service_ids: Vec<u64> = service_ids.map(|service_id| service_id.value()).collect();
+    let service_ids = serde_json::to_string(&service_ids).map_err(to_sql_error)?;
+    tx.execute(
+        &format!("DELETE FROM {table} WHERE service_id NOT IN (SELECT value FROM json_each(?1))"),
+        [service_ids],
+    )?;
+    Ok(())
 }
 
 fn read_programs(
@@ -420,18 +543,34 @@ fn parse_program(data: &str) -> rusqlite::Result<EpgProgram> {
 }
 
 fn migrate(conn: &mut Connection) -> Result<()> {
+    // A table with a reference is made again, which requires the references to be off.
+    conn.pragma_update(None, "foreign_keys", false)?;
+    let result = migrate_tables(conn);
+    conn.pragma_update(None, "foreign_keys", true)?;
+    result
+}
+
+fn migrate_tables(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
     match version {
         VERSION => return Ok(()),
         0 => {
-            tx.execute_batch(SCHEMA)?;
+            tx.execute_batch(SERVICES_SCHEMA)?;
+            tx.execute_batch(SEGMENTS_SCHEMA)?;
+            tx.execute_batch(META_SCHEMA)?;
             tx.execute_batch(PROGRAMS_SCHEMA)?;
         }
-        1 => tx.execute_batch(PROGRAMS_SCHEMA)?,
         // The programs are made again from the sections.
-        2 => {
-            tx.execute_batch("DROP TABLE programs")?;
+        1..=3 => {
+            tx.execute_batch(SERVICES_SCHEMA)?;
+            tx.execute_batch("ALTER TABLE segments RENAME TO old_segments")?;
+            tx.execute_batch(SEGMENTS_SCHEMA)?;
+            tx.execute_batch(
+                "INSERT INTO segments SELECT * FROM old_segments;
+                 DROP TABLE old_segments;
+                 DROP TABLE IF EXISTS programs;",
+            )?;
             tx.execute_batch(PROGRAMS_SCHEMA)?;
         }
         _ => return Err(Error::UnsupportedSchema(version)),

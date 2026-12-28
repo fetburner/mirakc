@@ -212,7 +212,7 @@ where
         tracing::debug!("Started");
         if self.config.jobs.scan_services.disabled {
             // Nothing to do.
-        } else if is_fresh(&self.config, "services.json") {
+        } else if is_fresh(&self.config, "epg.sqlite3") {
             tracing::debug!(job = "scan-services", "Skip initial scan");
             self.schedule_scan_services(ctx);
         } else {
@@ -220,7 +220,7 @@ where
         }
         if self.config.jobs.sync_clocks.disabled {
             // Nothing to do.
-        } else if is_fresh(&self.config, "clocks.json") {
+        } else if is_fresh(&self.config, "epg.sqlite3") {
             tracing::debug!(job = "sync-clocks", "Skip initial scan");
             self.schedule_sync_clocks(ctx);
         } else {
