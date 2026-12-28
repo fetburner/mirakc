@@ -369,47 +369,44 @@ fn to_sql_error(err: serde_json::Error) -> rusqlite::Error {
     rusqlite::Error::ToSqlConversionFailure(Box::new(err))
 }
 
-// Only the programs which differ from the saved ones are written.
+// Only the programs which differ from the saved ones are written.  SQLite compares them, so their
+// JSON must not depend on anything but their values.
 fn write_programs(tx: &Transaction<'_>, schedule: &EpgSchedule) -> rusqlite::Result<()> {
-    let mut saved: HashMap<i64, (i64, String)> = tx
-        .prepare("SELECT program_id, seq, data FROM programs WHERE service_id = ?1")?
-        .query_map([schedule.service_id.value() as i64], |row| {
-            Ok((row.get(0)?, (row.get(1)?, row.get(2)?)))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
+    // A row is returned only if it has been written.
     let mut upsert = tx.prepare(
         "INSERT INTO programs (program_id, service_id, seq, data, api) \
-         VALUES (?1, ?2, ?3, ?4, ?5) \
-         ON CONFLICT DO UPDATE SET seq = excluded.seq, data = excluded.data, api = excluded.api",
+         VALUES (?1, ?2, ?3, ?4, '') \
+         ON CONFLICT DO UPDATE SET seq = excluded.seq, data = excluded.data \
+         WHERE seq != excluded.seq OR data != excluded.data \
+         RETURNING program_id",
     )?;
+    let mut set_api = tx.prepare("UPDATE programs SET api = ?2 WHERE program_id = ?1")?;
     for (seq, program) in schedule.programs.values().enumerate() {
         let program_id = program.id.value() as i64;
-        let seq = seq as i64;
         let data = serde_json::to_string(program).map_err(to_sql_error)?;
-        // Parsed only if the text differs, because the order of the keys of a map in JSON is not
-        // stable.
-        if let Some((saved_seq, saved_data)) = saved.remove(&program_id) {
-            if saved_seq == seq
-                && (saved_data == data
-                    || parse_program(&saved_data).is_ok_and(|saved| saved == *program))
-            {
-                continue;
-            }
-        }
-        let api = program_json(program).map_err(to_sql_error)?;
-        let api = String::from_utf8(api).expect("JSON is UTF-8");
-        upsert.execute(params![
+        let written = upsert.exists(params![
             program_id,
             schedule.service_id.value() as i64,
-            seq,
+            seq as i64,
             data,
-            api
         ])?;
+        if written {
+            let api = program_json(program).map_err(to_sql_error)?;
+            let api = String::from_utf8(api).expect("JSON is UTF-8");
+            set_api.execute(params![program_id, api])?;
+        }
     }
-    let mut delete = tx.prepare("DELETE FROM programs WHERE program_id = ?1")?;
-    for program_id in saved.keys() {
-        delete.execute([program_id])?;
-    }
+    let program_ids: Vec<u64> = schedule
+        .programs
+        .values()
+        .map(|program| program.id.value())
+        .collect();
+    let program_ids = serde_json::to_string(&program_ids).map_err(to_sql_error)?;
+    tx.execute(
+        "DELETE FROM programs WHERE service_id = ?1 \
+         AND program_id NOT IN (SELECT value FROM json_each(?2))",
+        params![schedule.service_id.value() as i64, program_ids],
+    )?;
     Ok(())
 }
 

@@ -8,6 +8,7 @@ mod store;
 #[cfg(test)]
 pub(crate) mod stub;
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt;
@@ -1543,7 +1544,8 @@ pub struct EpgProgram {
     pub description: Option<String>,
     pub extended: Option<IndexMap<String, String>>,
     pub video: Option<ComponentDescriptor>,
-    pub audios: HashMap<u8, AudioComponentDescriptor>, // component_tag -> value
+    // Ordered, so that the same program is always the same JSON.
+    pub audios: BTreeMap<u8, AudioComponentDescriptor>, // component_tag -> value
     pub genres: Option<Vec<EpgGenre>>,
     pub series: Option<SeriesDescriptor>,
     pub event_group: Option<EventGroupDescriptor>,
@@ -1560,7 +1562,7 @@ impl EpgProgram {
             description: None,
             extended: None,
             video: None,
-            audios: HashMap::new(), // assumed that component_tag is unique in the same event
+            audios: BTreeMap::new(), // assumed that component_tag is unique in the same event
             genres: None,
             series: None,
             event_group: None,
@@ -1846,6 +1848,75 @@ mod tests {
         let restarted = create_epg_with_store(temp_dir.path(), id).await;
         assert!(restarted.schedules.is_empty());
         assert_eq!(restarted.programs_of(id).await.unwrap().len(), 2);
+    }
+
+    #[test(tokio::test)]
+    async fn test_unchanged_programs_are_not_written() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let id = ServiceId::from((1, 2));
+        let mut epg = create_epg_with_store(temp_dir.path(), id).await;
+        let section = |duration_of_2: i64| {
+            let mut section = create_eit_section(id, 1);
+            section.events = [(1, 30), (2, duration_of_2)]
+                .iter()
+                .map(|&(event_id, minutes): &(u16, i64)| EitEvent {
+                    event_id: event_id.into(),
+                    start_time: Some(Jst::today().and_hms_opt(0, 0, 0).map_or(0, |time| {
+                        time.and_local_timezone(Jst).unwrap().timestamp_millis()
+                    })),
+                    duration: Some(minutes * 60000),
+                    scrambled: false,
+                    descriptors: Vec::new(),
+                })
+                .collect();
+            section
+        };
+        epg.prepare_schedule(id, Jst::today()).await;
+        epg.update_schedule(section(30));
+        epg.flush_schedule(id).await;
+
+        let conn = rusqlite::Connection::open(temp_dir.path().join("epg.sqlite3")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE written (program_id INTEGER);
+             CREATE TRIGGER count_updates AFTER UPDATE ON programs
+                 BEGIN INSERT INTO written VALUES (new.program_id); END;",
+        )
+        .unwrap();
+        // The same programs.
+        epg.programs_written.clear();
+        epg.prepare_schedule(id, Jst::today()).await;
+        epg.update_schedule(section(30));
+        epg.flush_schedule(id).await;
+        let count: i64 = conn
+            .query_row("SELECT count(*) FROM written", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+
+        // Only the changed one is written, with its JSON for the API.
+        epg.prepare_schedule(id, Jst::today()).await;
+        epg.update_schedule(section(45));
+        epg.flush_schedule(id).await;
+        let program_id = ProgramId::from((id, Eid::from(2)));
+        let written: Vec<i64> = conn
+            .prepare("SELECT DISTINCT program_id FROM written")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(written, vec![program_id.value() as i64]);
+        let api: String = conn
+            .query_row(
+                "SELECT api FROM programs WHERE program_id = ?1",
+                [program_id.value() as i64],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let program = epg.find_program(program_id).await.unwrap();
+        assert_eq!(
+            api.into_bytes(),
+            serde_json::to_vec(&crate::models::MirakurunProgram::from(program)).unwrap()
+        );
     }
 
     #[test(tokio::test)]
