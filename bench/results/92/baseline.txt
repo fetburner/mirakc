@@ -1,0 +1,18 @@
+services=66 programs=17045 with_2_or_more_audios=0
+{"scenario": "initial", "wall_ms": 323.1, "cpu_ms": 238.1, "max_transaction_ms": 16.05, "rust_peak_kib": 11, "sqlite_peak_kib": 191, "written_kib": 119516}
+{"scenario": "noop", "wall_ms": 69.5, "cpu_ms": 66.7, "max_transaction_ms": 1.68, "rust_peak_kib": 374, "sqlite_peak_kib": 4, "written_kib": 1}
+{"scenario": "change-1%", "wall_ms": 73.9, "cpu_ms": 70.9, "max_transaction_ms": 1.80, "rust_peak_kib": 376, "sqlite_peak_kib": 12, "written_kib": 1340}
+{"scenario": "reorder", "wall_ms": 313.4, "cpu_ms": 255.7, "max_transaction_ms": 12.32, "rust_peak_kib": 374, "sqlite_peak_kib": 26, "written_kib": 116740}
+{"scenario": "change-all", "wall_ms": 330.0, "cpu_ms": 271.9, "max_transaction_ms": 11.28, "rust_peak_kib": 376, "sqlite_peak_kib": 18, "written_kib": 116046}
+services=66 programs=17045 with_2_or_more_audios=0
+{"scenario": "initial", "wall_ms": 327.6, "cpu_ms": 241.5, "max_transaction_ms": 15.16, "rust_peak_kib": 11, "sqlite_peak_kib": 191, "written_kib": 119516}
+{"scenario": "noop", "wall_ms": 70.5, "cpu_ms": 67.8, "max_transaction_ms": 1.67, "rust_peak_kib": 374, "sqlite_peak_kib": 4, "written_kib": 1}
+{"scenario": "change-1%", "wall_ms": 76.4, "cpu_ms": 74.2, "max_transaction_ms": 1.77, "rust_peak_kib": 376, "sqlite_peak_kib": 12, "written_kib": 1340}
+{"scenario": "reorder", "wall_ms": 328.5, "cpu_ms": 263.6, "max_transaction_ms": 12.80, "rust_peak_kib": 374, "sqlite_peak_kib": 26, "written_kib": 116740}
+{"scenario": "change-all", "wall_ms": 338.6, "cpu_ms": 282.7, "max_transaction_ms": 12.29, "rust_peak_kib": 376, "sqlite_peak_kib": 18, "written_kib": 116046}
+services=66 programs=17045 with_2_or_more_audios=0
+{"scenario": "initial", "wall_ms": 300.6, "cpu_ms": 231.6, "max_transaction_ms": 14.44, "rust_peak_kib": 11, "sqlite_peak_kib": 191, "written_kib": 119516}
+{"scenario": "noop", "wall_ms": 65.2, "cpu_ms": 63.8, "max_transaction_ms": 1.50, "rust_peak_kib": 374, "sqlite_peak_kib": 4, "written_kib": 1}
+{"scenario": "change-1%", "wall_ms": 69.9, "cpu_ms": 68.3, "max_transaction_ms": 1.55, "rust_peak_kib": 376, "sqlite_peak_kib": 12, "written_kib": 1340}
+{"scenario": "reorder", "wall_ms": 300.3, "cpu_ms": 245.7, "max_transaction_ms": 11.42, "rust_peak_kib": 374, "sqlite_peak_kib": 26, "written_kib": 116740}
+{"scenario": "change-all", "wall_ms": 326.5, "cpu_ms": 274.5, "max_transaction_ms": 10.91, "rust_peak_kib": 376, "sqlite_peak_kib": 18, "written_kib": 116046}
