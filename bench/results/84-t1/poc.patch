@@ -1,0 +1,600 @@
+diff --git a/mirakc-core/src/timeshift/recorder.rs b/mirakc-core/src/timeshift/recorder.rs
+index b9d8b6fe..b70dbb76 100644
+--- a/mirakc-core/src/timeshift/recorder.rs
++++ b/mirakc-core/src/timeshift/recorder.rs
+@@ -38,7 +38,6 @@ pub struct TimeshiftRecorder<T> {
+     service: EpgService,
+     // The `end` property of the last record equals to the last item in `points`
+     // while recording.
+-    // With `store`, only the records which have not been saved and the last one.
+     records: IndexMap<TimeshiftRecordId, TimeshiftRecord>,
+     store: Option<TimeshiftStore>,
+     // Each item in `points` corresponds to the start point of a chunk.
+@@ -211,13 +210,9 @@ impl<T> TimeshiftRecorder<T> {
+         if let Some(service) = loaded.service {
+             self.service = service;
+         }
+-        self.records = loaded
+-            .last_record
+-            .into_iter()
+-            .map(|record| (record.id, record))
+-            .collect();
++        self.records = loaded.records;
+         self.points = loaded.points;
+-        let len = store.len(&self.records);
++        let len = self.records.len();
+         self.store = Some(store);
+         Ok(len)
+     }
+@@ -231,7 +226,7 @@ impl<T> TimeshiftRecorder<T> {
+                     &self.service,
+                     chunk_size,
+                     max_chunks,
+-                    &mut self.records,
++                    &self.records,
+                     &self.points,
+                 )
+                 .await;
+@@ -317,56 +312,23 @@ impl<T> TimeshiftRecorder<T> {
+             start_time: self.start_time(),
+             end_time: self.end_time(),
+             duration: self.duration(),
+-            num_records: self.num_records(),
++            num_records: self.records.len(),
+             pipeline,
+             recording: self.recording,
+             current_record_id: self.current_record_id,
+         }
+     }
+ 
+-    fn num_records(&self) -> usize {
+-        match self.store {
+-            Some(ref store) => store.len(&self.records),
+-            None => self.records.len(),
+-        }
+-    }
+-
+     fn start_time(&self) -> Option<DateTime<Jst>> {
+-        let stored = self.store.as_ref().and_then(|store| store.first_start());
+-        stored.or_else(|| {
+-            self.records
+-                .first()
+-                .map(|(_, record)| record.start.timestamp)
+-        })
++        self.records
++            .first()
++            .map(|(_, record)| record.start.timestamp)
+     }
+ 
+     fn end_time(&self) -> Option<DateTime<Jst>> {
+-        let stored = self.store.as_ref().and_then(|store| store.last_start());
+         self.records
+             .last()
+             .map(|(_, record)| record.start.timestamp)
+-            .or(stored)
+-    }
+-
+-    async fn all_records(&self) -> Result<Vec<TimeshiftRecordModel>, Error> {
+-        let mut records = match self.store {
+-            Some(ref store) => store.records().await?,
+-            None => IndexMap::new(),
+-        };
+-        records.extend(self.records.iter().map(|(id, r)| (*id, r.clone())));
+-        Ok(records
+-            .values()
+-            .map(|r| r.get_model(self.config()))
+-            .collect())
+-    }
+-
+-    // The one in memory is newer than the one in the database.
+-    async fn find_record(&self, id: TimeshiftRecordId) -> Result<Option<TimeshiftRecord>, Error> {
+-        match (self.records.get(&id), &self.store) {
+-            (Some(record), _) => Ok(Some(record.clone())),
+-            (None, Some(store)) => store.record(id).await,
+-            (None, None) => Ok(None),
+-        }
+     }
+ 
+     fn duration(&self) -> Duration {
+@@ -383,7 +345,7 @@ where
+     T: Call<StartStreaming>,
+     T: TriggerFactory<StopStreaming>,
+ {
+-    async fn create_live_stream_source(
++    fn create_live_stream_source(
+         &self,
+         record_id: Option<TimeshiftRecordId>,
+     ) -> Result<TimeshiftLiveStreamSource, Error> {
+@@ -393,23 +355,20 @@ where
+         let name = self.name.clone();
+         let file = self.config().ts_file.clone();
+         let point = if let Some(id) = record_id {
+-            let record = self.find_record(id).await?.ok_or(Error::ProgramNotFound)?;
+-            record.start
++            let record = self.records.get(&id).ok_or(Error::ProgramNotFound)?;
++            record.start.clone()
+         } else {
+             self.points[0].clone()
+         };
+         Ok(TimeshiftLiveStreamSource { name, file, point })
+     }
+ 
+-    async fn create_record_stream_source(
++    fn create_record_stream_source(
+         &self,
+         record_id: TimeshiftRecordId,
+         range: &Option<ContentRange>,
+     ) -> Result<TimeshiftRecordStreamSource, Error> {
+-        let record = self
+-            .find_record(record_id)
+-            .await?
+-            .ok_or(Error::ProgramNotFound)?;
++        let record = self.records.get(&record_id).ok_or(Error::ProgramNotFound)?;
+         record.create_record_stream_source(self.name.clone(), self.config(), range)
+     }
+ 
+@@ -587,7 +546,12 @@ where
+         _msg: QueryTimeshiftRecords,
+         _ctx: &mut Context<Self>,
+     ) -> <QueryTimeshiftRecords as Message>::Reply {
+-        self.all_records().await
++        let records = self
++            .records
++            .values()
++            .map(|record| record.get_model(self.config()))
++            .collect();
++        Ok(records)
+     }
+ }
+ 
+@@ -603,8 +567,8 @@ where
+         msg: QueryTimeshiftRecord,
+         _ctx: &mut Context<Self>,
+     ) -> <QueryTimeshiftRecord as Message>::Reply {
+-        self.find_record(msg.record_id)
+-            .await?
++        self.records
++            .get(&msg.record_id)
+             .map(|record| record.get_model(self.config()))
+             .ok_or(Error::RecordNotFound)
+     }
+@@ -622,7 +586,7 @@ where
+         msg: CreateTimeshiftLiveStreamSource,
+         _ctx: &mut Context<Self>,
+     ) -> <CreateTimeshiftLiveStreamSource as Message>::Reply {
+-        self.create_live_stream_source(msg.record_id).await
++        self.create_live_stream_source(msg.record_id)
+     }
+ }
+ 
+@@ -639,7 +603,6 @@ where
+         _ctx: &mut Context<Self>,
+     ) -> <CreateTimeshiftRecordStreamSource as Message>::Reply {
+         self.create_record_stream_source(msg.record_id, &msg.range)
+-            .await
+     }
+ }
+ 
+@@ -932,9 +895,6 @@ impl<T> TimeshiftRecorder<T> {
+         self.invalidate_first_chunk();
+         self.purge_expired_records();
+         self.crop_record_to_be_overwritten();
+-        if let Some(ref mut store) = self.store {
+-            store.expire(self.points[0].clone());
+-        }
+     }
+ 
+     fn invalidate_first_chunk(&mut self) {
+@@ -959,6 +919,9 @@ impl<T> TimeshiftRecorder<T> {
+             .unwrap_or(self.records.len());
+         for (_, record) in self.records.drain(0..n) {
+             // remove first n records
++            if let Some(ref mut store) = self.store {
++                store.purge(record.id);
++            }
+             tracing::info!(recorder.name = self.name, %record.id, %record.program.id, "Record purged");
+         }
+     }
+@@ -1326,7 +1289,7 @@ mod tests {
+                                 .await;
+                         }
+                     }
+-                    assert_same(&json, &db).await;
++                    assert_same(&json, &db);
+                     if k < *length {
+                         step += 1;
+                     }
+@@ -1343,8 +1306,8 @@ mod tests {
+             };
+             json.handle_chunk(point.clone()).await;
+             db.handle_chunk(point).await;
+-            assert_same(&json, &db).await;
+-            assert!(db.records.len() <= 1, "round {round}");
++            assert_same(&json, &db);
++            assert_eq!(db.records.len(), json.records.len(), "round {round}");
+             // What timeshift-fs reads.
+             let data = super::super::read_database(&db.config().data_file, "test").unwrap();
+             assert_eq!(data.records.len(), json.records.len());
+@@ -1358,25 +1321,95 @@ mod tests {
+             db = recorder!(db_config.clone());
+             json.load_data();
+             db.load_data();
+-            assert_same(&json, &db).await;
++            assert_same(&json, &db);
+             step += 1;
+         }
+-        assert!(json.num_records() > 1);
+-        assert!(json.num_records() < 3 * lengths.len());
++        assert!(json.records.len() > 1);
++        assert!(json.records.len() < 3 * lengths.len());
++    }
++
++    // What expired while the database couldn't be written is removed once it can.
++    #[test(tokio::test)]
++    async fn test_timeshift_recorder_sqlite_store_after_failures() {
++        let temp_dir = TempDir::new().unwrap();
++        let json_config = create_small_config(temp_dir.path(), "data-file.json");
++        let db_config = create_small_config(temp_dir.path(), "data-file.sqlite3");
++
++        let mut json = recorder!(json_config.clone());
++        let mut db = recorder!(db_config.clone());
++        json.load_data();
++        db.load_data();
++
++        let chunk_size = json.config().chunk_size as u64;
++        let file_size = json.config().max_file_size();
++        let base = jst!("2021-01-01T00:00:00+09:00");
++        let at = |step: i64| TimeshiftPoint {
++            timestamp: base + Duration::try_seconds(step * 10).unwrap(),
++            pos: (step as u64 * chunk_size) % file_size,
++        };
++        let execute = |sql: &str| {
++            rusqlite::Connection::open(&db_config.timeshift.recorders["test"].data_file)
++                .unwrap()
++                .execute_batch(sql)
++                .unwrap()
++        };
++
++        for step in 0..40 {
++            if step == 12 {
++                execute(
++                    "CREATE TRIGGER broken BEFORE INSERT ON points
++                     BEGIN SELECT RAISE(ABORT, 'broken'); END",
++                );
++            }
++            if step == 30 {
++                execute("DROP TRIGGER broken");
++            }
++            for recorder in [&mut json, &mut db] {
++                recorder.handle_chunk(at(step)).await;
++                let program_id = ProgramId::new(0.into(), 1.into(), (step as u16 + 1).into());
++                let event = || EitEvent {
++                    event_id: (step as u16 + 1).into(),
++                    start_time: Some(base.timestamp_millis()),
++                    duration: Some(60_000),
++                    scrambled: false,
++                    descriptors: vec![],
++                };
++                recorder
++                    .handle_event_start(program_id, event(), at(step))
++                    .await;
++                recorder
++                    .handle_event_end(program_id, event(), at(step + 1))
++                    .await;
++            }
++        }
++        json.handle_chunk(at(40)).await;
++        db.handle_chunk(at(40)).await;
++        assert_same(&json, &db);
++
++        let mut json = recorder!(json_config.clone());
++        let mut db = recorder!(db_config.clone());
++        json.load_data();
++        db.load_data();
++        assert_same(&json, &db);
++        assert!(json.records.len() < 12);
+     }
+ 
+-    async fn assert_same<T>(json: &TimeshiftRecorder<T>, db: &TimeshiftRecorder<T>) {
++    fn assert_same<T>(json: &TimeshiftRecorder<T>, db: &TimeshiftRecorder<T>) {
+         let summary = |records: Vec<TimeshiftRecordModel>| {
+             records
+                 .into_iter()
+                 .map(|r| (r.id, r.program.id, r.start_time, r.end_time, r.size))
+                 .collect::<Vec<_>>()
+         };
+-        assert_eq!(
+-            summary(json.all_records().await.unwrap()),
+-            summary(db.all_records().await.unwrap())
+-        );
+-        assert_eq!(json.num_records(), db.num_records());
++        let models = |recorder: &TimeshiftRecorder<T>| {
++            recorder
++                .records
++                .values()
++                .map(|record| record.get_model(recorder.config()))
++                .collect::<Vec<_>>()
++        };
++        assert_eq!(summary(models(json)), summary(models(db)));
++        assert_eq!(json.records.len(), db.records.len());
+         assert_eq!(json.start_time(), db.start_time());
+         assert_eq!(json.end_time(), db.end_time());
+     }
+diff --git a/mirakc-core/src/timeshift/store.rs b/mirakc-core/src/timeshift/store.rs
+index fb3768a1..794f3815 100644
+--- a/mirakc-core/src/timeshift/store.rs
++++ b/mirakc-core/src/timeshift/store.rs
+@@ -1,8 +1,7 @@
+-//! PoC for #84: keeps the records and the points of a recorder in SQLite, when the data file is
+-//! `*.sqlite3`.  Only the records which have not been saved and the last one stay in memory.
++//! PoC for #84 (T1): keeps the records and the points of a recorder in SQLite, when the data file
++//! is `*.sqlite3`.  All of them stay in memory, and only the changes are written.
+ //! Recorders which have the same data file share one database, as each one costs about 0.4 MiB.
+ 
+-use std::collections::HashSet;
+ use std::collections::VecDeque;
+ use std::path::Path;
+ use std::path::PathBuf;
+@@ -47,15 +46,12 @@ const COLUMNS: &str = "id, start_ts, start_pos, end_ts, end_pos, program";
+ pub(super) struct TimeshiftStore {
+     db: Database,
+     recorder: String,
+-    /// The number of records in the database.
+-    count: usize,
+-    first_start: Option<DateTime<Jst>>,
+-    last_start: Option<DateTime<Jst>>,
+-    /// The records in memory which are in the database too.
+-    saved: HashSet<TimeshiftRecordId>,
++    /// The last record at the last successful saving.  Records before it don't change except the
++    /// first one, which is cropped.
++    saved_last: Option<TimeshiftRecordId>,
+     saved_service: Option<String>,
+-    /// The first point, if records have expired since the last saving.
+-    purge: Option<TimeshiftPoint>,
++    /// The records which have been purged since the last successful saving.
++    purged: Vec<u32>,
+     /// The newest point in the database.
+     saved_point: Option<i64>,
+ }
+@@ -64,7 +60,7 @@ pub(super) struct Loaded {
+     pub service: Option<EpgService>,
+     pub chunk_size: Option<usize>,
+     pub max_chunks: Option<usize>,
+-    pub last_record: Option<TimeshiftRecord>,
++    pub records: IndexMap<TimeshiftRecordId, TimeshiftRecord>,
+     pub points: VecDeque<TimeshiftPoint>,
+ }
+ 
+@@ -147,20 +143,8 @@ fn points(conn: &Connection, recorder: &str) -> rusqlite::Result<VecDeque<Timesh
+         .collect()
+ }
+ 
+-type Stats = (usize, Option<i64>, Option<i64>);
+-
+-fn stats(conn: &Connection, recorder: &str) -> rusqlite::Result<Stats> {
+-    conn.query_row(
+-        "SELECT (SELECT count(*) FROM records WHERE recorder = ?1),
+-                (SELECT start_ts FROM records WHERE recorder = ?1 ORDER BY id LIMIT 1),
+-                (SELECT start_ts FROM records WHERE recorder = ?1 ORDER BY id DESC LIMIT 1)",
+-        [recorder],
+-        |row| Ok((row.get::<_, i64>(0)? as usize, row.get(1)?, row.get(2)?)),
+-    )
+-}
+-
+ impl TimeshiftStore {
+-    /// Opens the database and loads what stays in memory.  This blocks.
++    /// Opens the database and loads all of the recorder.  This blocks.
+     pub fn open(
+         path: &Path,
+         recorder: &str,
+@@ -169,60 +153,55 @@ impl TimeshiftStore {
+         let db = database(path, config)?;
+         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+             .map_err(|err| database_error(err.into()))?;
+-        let load = || -> rusqlite::Result<(Loaded, Stats)> {
++        // Everything is read once, so a large page cache only leaves freed memory behind.
++        conn.pragma_update(None, "cache_size", -64)
++            .map_err(|err| database_error(err.into()))?;
++        let load = || -> rusqlite::Result<Loaded> {
+             let service = meta(&conn, recorder, "service")?;
+-            let last_record = conn
+-                .query_row(
+-                    &format!(
+-                        "SELECT {COLUMNS} FROM records WHERE recorder = ?1 ORDER BY id DESC LIMIT 1"
+-                    ),
+-                    [recorder],
+-                    record,
+-                )
+-                .optional()?;
+-            let loaded = Loaded {
++            Ok(Loaded {
+                 service: service.and_then(|s| serde_json::from_str(&s).ok()),
+                 chunk_size: meta(&conn, recorder, "chunk_size")?.and_then(|s| s.parse().ok()),
+                 max_chunks: meta(&conn, recorder, "max_chunks")?.and_then(|s| s.parse().ok()),
+-                last_record,
++                records: records(&conn, recorder)?,
+                 points: points(&conn, recorder)?,
+-            };
+-            Ok((loaded, stats(&conn, recorder)?))
++            })
+         };
+-        let (loaded, (count, first_start, last_start)) =
+-            load().map_err(|err| database_error(err.into()))?;
++        let loaded = load().map_err(|err| database_error(err.into()))?;
+         let store = TimeshiftStore {
+             db,
+             recorder: recorder.to_string(),
+-            count,
+-            first_start: first_start.map(time),
+-            last_start: last_start.map(time),
+-            saved: loaded.last_record.iter().map(|record| record.id).collect(),
++            saved_last: loaded.records.keys().last().copied(),
+             saved_point: loaded.points.back().map(|p| p.timestamp.timestamp_millis()),
+             saved_service: None,
+-            purge: None,
++            purged: vec![],
+         };
+         Ok((store, loaded))
+     }
+ 
+-    pub fn expire(&mut self, first_point: TimeshiftPoint) {
+-        self.purge = Some(first_point);
++    pub fn purge(&mut self, id: TimeshiftRecordId) {
++        self.purged.push(id.value());
+     }
+ 
+-    /// Saves the changes, and drops the records in memory except the last one.
++    /// Saves the changes.
+     pub async fn save(
+         &mut self,
+         service: &EpgService,
+         chunk_size: usize,
+         max_chunks: usize,
+-        buffer: &mut IndexMap<TimeshiftRecordId, TimeshiftRecord>,
++        records: &IndexMap<TimeshiftRecordId, TimeshiftRecord>,
+         points: &VecDeque<TimeshiftPoint>,
+     ) -> Result<(), Error> {
+         let service = serde_json::to_string(service)?;
+         let new_service = (self.saved_service.as_ref() != Some(&service)).then(|| service.clone());
+-        let purge = self.purge.clone();
++        let purged = self.purged.clone();
++        // The first one, and those which may have changed since the last successful saving.
++        let changed = self
++            .saved_last
++            .and_then(|id| records.get_index_of(&id))
++            .unwrap_or(0);
++        let first_record = records.values().take(changed.min(1));
+         let mut rows = vec![];
+-        for record in buffer.values() {
++        for record in first_record.chain(records.values().skip(changed)) {
+             rows.push((
+                 record.id.value(),
+                 record.start.timestamp.timestamp_millis(),
+@@ -243,8 +222,8 @@ impl TimeshiftStore {
+             .collect();
+ 
+         let recorder = self.recorder.clone();
+-        let stats = self
+-            .db
++        let records_last = records.keys().last().copied();
++        self.db
+             .write(move |tx| {
+                 if let Some(service) = new_service {
+                     let mut stmt = tx.prepare(
+@@ -264,26 +243,12 @@ impl TimeshiftStore {
+                         stmt.execute(params![recorder, ts, pos])?;
+                     }
+                 }
+-                if let Some(ref point) = purge {
+-                    // The records before the first one which ends after the point.
+-                    tx.prepare(
+-                        "DELETE FROM records WHERE recorder = ?1 AND id < ifnull(
+-                             (SELECT id FROM records WHERE recorder = ?1 AND end_ts > ?2
+-                              ORDER BY id LIMIT 1), 4294967296)",
+-                    )?
+-                    .execute(params![recorder, point.timestamp.timestamp_millis()])?;
+-                    // Only the first record can have started before the point.
+-                    tx.prepare(
+-                        "UPDATE records SET start_ts = ?2, start_pos = ?3
+-                         WHERE recorder = ?1 AND start_ts < ?2
+-                           AND id = (SELECT id FROM records WHERE recorder = ?1
+-                                     ORDER BY id LIMIT 1)",
+-                    )?
+-                    .execute(params![
+-                        recorder,
+-                        point.timestamp.timestamp_millis(),
+-                        point.pos as i64
+-                    ])?;
++                {
++                    let mut stmt =
++                        tx.prepare("DELETE FROM records WHERE recorder = ?1 AND id = ?2")?;
++                    for id in purged {
++                        stmt.execute(params![recorder, id])?;
++                    }
+                 }
+                 {
+                     let mut stmt = tx.prepare(
+@@ -299,80 +264,17 @@ impl TimeshiftStore {
+                         stmt.execute(params![recorder, row.0, row.1, row.2, row.3, row.4, row.5])?;
+                     }
+                 }
+-                stats(tx, &recorder)
++                Ok(())
+             })
+             .await
+             .map_err(database_error)?;
+ 
+         self.saved_service = Some(service);
+         self.saved_point = last;
+-        self.purge = None;
+-        self.count = stats.0;
+-        self.first_start = stats.1.map(time);
+-        self.last_start = stats.2.map(time);
+-        if buffer.len() > 1 {
+-            buffer.drain(0..buffer.len() - 1);
+-        }
+-        self.saved = buffer.keys().copied().collect();
++        self.saved_last = records_last;
++        self.purged.clear();
+         Ok(())
+     }
+-
+-    pub fn len(&self, buffer: &IndexMap<TimeshiftRecordId, TimeshiftRecord>) -> usize {
+-        self.count + buffer.keys().filter(|id| !self.saved.contains(id)).count()
+-    }
+-
+-    pub fn first_start(&self) -> Option<DateTime<Jst>> {
+-        self.first_start
+-    }
+-
+-    pub fn last_start(&self) -> Option<DateTime<Jst>> {
+-        self.last_start
+-    }
+-
+-    /// The records in the database, which may be older than the ones in memory.
+-    pub async fn records(&self) -> Result<IndexMap<TimeshiftRecordId, TimeshiftRecord>, Error> {
+-        let recorder = self.recorder.clone();
+-        let mut records = self
+-            .db
+-            .read(move |tx| records(tx, &recorder))
+-            .await
+-            .map_err(database_error)?;
+-        records.retain(|_, record| self.remains(record));
+-        Ok(records)
+-    }
+-
+-    pub async fn record(&self, id: TimeshiftRecordId) -> Result<Option<TimeshiftRecord>, Error> {
+-        let id = id.value();
+-        let recorder = self.recorder.clone();
+-        let record = self
+-            .db
+-            .read(move |tx| {
+-                tx.query_row(
+-                    &format!("SELECT {COLUMNS} FROM records WHERE recorder = ?1 AND id = ?2"),
+-                    params![recorder, id],
+-                    record,
+-                )
+-                .optional()
+-            })
+-            .await
+-            .map_err(database_error)?;
+-        Ok(record.and_then(|mut record| self.remains(&mut record).then_some(record)))
+-    }
+-
+-    /// Applies the expiry which has not been saved, e.g. because the last saving has failed.
+-    /// Returns `false` if the record has expired.
+-    fn remains(&self, record: &mut TimeshiftRecord) -> bool {
+-        let Some(ref point) = self.purge else {
+-            return true;
+-        };
+-        if record.end.timestamp <= point.timestamp {
+-            return false;
+-        }
+-        if record.start.timestamp < point.timestamp {
+-            record.start = point.clone();
+-        }
+-        true
+-    }
+ }
+ 
+ fn database_error(err: crate::sqlite::Error) -> Error {
