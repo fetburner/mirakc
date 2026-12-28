@@ -1,0 +1,106 @@
+{
+ "trial-sqlite": {
+  "epg": {
+   "branches": 327,
+   "cognitive": 234,
+   "functions": 221,
+   "lines": 2804
+  },
+  "files": {
+   "clock_synchronizer.rs": {
+    "branches": 14,
+    "cognitive": 6,
+    "functions": 3,
+    "lines": 120
+   },
+   "eit_feeder.rs": {
+    "branches": 20,
+    "cognitive": 3,
+    "functions": 10,
+    "lines": 258
+   },
+   "job.rs": {
+    "branches": 24,
+    "cognitive": 19,
+    "functions": 28,
+    "lines": 363
+   },
+   "mod.rs": {
+    "branches": 153,
+    "cognitive": 148,
+    "functions": 117,
+    "lines": 1391
+   },
+   "models.rs": {
+    "branches": 6,
+    "cognitive": 3,
+    "functions": 12,
+    "lines": 157
+   },
+   "service_scanner.rs": {
+    "branches": 15,
+    "cognitive": 6,
+    "functions": 5,
+    "lines": 140
+   },
+   "store.rs": {
+    "branches": 95,
+    "cognitive": 49,
+    "functions": 46,
+    "lines": 375
+   }
+  }
+ },
+ "poc": {
+  "epg": {
+   "branches": 350,
+   "cognitive": 227,
+   "functions": 240,
+   "lines": 2926
+  },
+  "files": {
+   "clock_synchronizer.rs": {
+    "branches": 14,
+    "cognitive": 6,
+    "functions": 3,
+    "lines": 120
+   },
+   "eit_feeder.rs": {
+    "branches": 20,
+    "cognitive": 3,
+    "functions": 10,
+    "lines": 258
+   },
+   "job.rs": {
+    "branches": 24,
+    "cognitive": 19,
+    "functions": 28,
+    "lines": 363
+   },
+   "mod.rs": {
+    "branches": 149,
+    "cognitive": 136,
+    "functions": 124,
+    "lines": 1398
+   },
+   "models.rs": {
+    "branches": 6,
+    "cognitive": 3,
+    "functions": 12,
+    "lines": 157
+   },
+   "service_scanner.rs": {
+    "branches": 15,
+    "cognitive": 6,
+    "functions": 5,
+    "lines": 140
+   },
+   "store.rs": {
+    "branches": 122,
+    "cognitive": 54,
+    "functions": 58,
+    "lines": 490
+   }
+  }
+ }
+}
