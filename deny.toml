@@ -21,6 +21,10 @@ yanked = "deny"
 id = "RUSTSEC-2024-0436"
 reason = "the `paste` crate has been finished development and no other replacement at this point"
 
+[[advisories.ignore]]
+id = "RUSTSEC-2026-0733"
+reason = "`eventsource-stream` has no fixed release.  Only the remote on-air program tracker reads event streams, from a server which the user configures"
+
 [bans]
 allow-wildcard-paths = true
 deny = [
