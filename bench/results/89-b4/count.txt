@@ -1,0 +1,13 @@
+commit_or_retry: 14
+commit: 12
+SaveSchedules handler: 20
+emit_pending_events: 28
+enum PendingEvent: 8
+has_unsaved_changes: 3
+struct Schedules: 4
+impl Deref for Schedules: 7
+impl Schedules: 32
+total: 128
+calls of commit_or_retry: 16
+pending_events.push: 13
+lines of mod.rs and store.rs: 4302
