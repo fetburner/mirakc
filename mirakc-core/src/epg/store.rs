@@ -32,7 +32,7 @@ use crate::sqlite::Error;
 use crate::sqlite::Result;
 
 /// Stored in `PRAGMA user_version`.
-const VERSION: i64 = 3;
+const VERSION: i64 = 4;
 
 const SCHEMA: &str = "
 CREATE TABLE segments (
@@ -54,9 +54,15 @@ CREATE TABLE programs (
     service_id INTEGER NOT NULL,
     seq INTEGER NOT NULL,
     data TEXT NOT NULL,
-    api TEXT NOT NULL
+    api TEXT NOT NULL,
+    start_at INTEGER GENERATED ALWAYS AS (json_extract(data, '$.start_at')) VIRTUAL,
+    end_at INTEGER GENERATED ALWAYS AS
+        (json_extract(data, '$.start_at') + json_extract(data, '$.duration')) VIRTUAL,
+    name TEXT GENERATED ALWAYS AS (json_extract(data, '$.name')) VIRTUAL
 ) STRICT;
 CREATE INDEX programs_service_id ON programs (service_id, seq);
+CREATE INDEX programs_start_at ON programs (start_at);
+CREATE INDEX programs_name ON programs (name);
 ";
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -432,7 +438,7 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         }
         1 => tx.execute_batch(PROGRAMS_SCHEMA)?,
         // The programs are made again from the sections.
-        2 => {
+        2 | 3 => {
             tx.execute_batch("DROP TABLE programs")?;
             tx.execute_batch(PROGRAMS_SCHEMA)?;
         }
