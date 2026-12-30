@@ -1,0 +1,106 @@
+{
+ "d11a": {
+  "epg": {
+   "branches": 269,
+   "cognitive": 170,
+   "functions": 198,
+   "lines": 2570
+  },
+  "files": {
+   "clock_synchronizer.rs": {
+    "branches": 14,
+    "cognitive": 6,
+    "functions": 3,
+    "lines": 120
+   },
+   "eit_feeder.rs": {
+    "branches": 20,
+    "cognitive": 3,
+    "functions": 10,
+    "lines": 258
+   },
+   "job.rs": {
+    "branches": 23,
+    "cognitive": 19,
+    "functions": 28,
+    "lines": 354
+   },
+   "mod.rs": {
+    "branches": 107,
+    "cognitive": 93,
+    "functions": 95,
+    "lines": 1180
+   },
+   "models.rs": {
+    "branches": 6,
+    "cognitive": 3,
+    "functions": 12,
+    "lines": 157
+   },
+   "service_scanner.rs": {
+    "branches": 15,
+    "cognitive": 6,
+    "functions": 5,
+    "lines": 140
+   },
+   "store.rs": {
+    "branches": 84,
+    "cognitive": 40,
+    "functions": 45,
+    "lines": 361
+   }
+  }
+ },
+ "e1": {
+  "epg": {
+   "branches": 267,
+   "cognitive": 165,
+   "functions": 188,
+   "lines": 2538
+  },
+  "files": {
+   "clock_synchronizer.rs": {
+    "branches": 14,
+    "cognitive": 6,
+    "functions": 3,
+    "lines": 120
+   },
+   "eit_feeder.rs": {
+    "branches": 20,
+    "cognitive": 3,
+    "functions": 10,
+    "lines": 258
+   },
+   "job.rs": {
+    "branches": 23,
+    "cognitive": 19,
+    "functions": 28,
+    "lines": 354
+   },
+   "mod.rs": {
+    "branches": 103,
+    "cognitive": 87,
+    "functions": 86,
+    "lines": 1139
+   },
+   "models.rs": {
+    "branches": 6,
+    "cognitive": 3,
+    "functions": 12,
+    "lines": 157
+   },
+   "service_scanner.rs": {
+    "branches": 15,
+    "cognitive": 6,
+    "functions": 5,
+    "lines": 140
+   },
+   "store.rs": {
+    "branches": 86,
+    "cognitive": 41,
+    "functions": 44,
+    "lines": 370
+   }
+  }
+ }
+}
