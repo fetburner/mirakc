@@ -1,0 +1,141 @@
+diff --git a/mirakc-core/src/timeshift/recorder.rs b/mirakc-core/src/timeshift/recorder.rs
+index b9d8b6fe..96afc8ee 100644
+--- a/mirakc-core/src/timeshift/recorder.rs
++++ b/mirakc-core/src/timeshift/recorder.rs
+@@ -217,7 +217,7 @@ impl<T> TimeshiftRecorder<T> {
+             .map(|record| (record.id, record))
+             .collect();
+         self.points = loaded.points;
+-        let len = store.len(&self.records);
++        let len = store.len();
+         self.store = Some(store);
+         Ok(len)
+     }
+@@ -326,46 +326,47 @@ impl<T> TimeshiftRecorder<T> {
+ 
+     fn num_records(&self) -> usize {
+         match self.store {
+-            Some(ref store) => store.len(&self.records),
++            Some(ref store) => store.len(),
+             None => self.records.len(),
+         }
+     }
+ 
+     fn start_time(&self) -> Option<DateTime<Jst>> {
+-        let stored = self.store.as_ref().and_then(|store| store.first_start());
+-        stored.or_else(|| {
+-            self.records
++        match self.store {
++            Some(ref store) => store.first_start(),
++            None => self
++                .records
+                 .first()
+-                .map(|(_, record)| record.start.timestamp)
+-        })
++                .map(|(_, record)| record.start.timestamp),
++        }
+     }
+ 
+     fn end_time(&self) -> Option<DateTime<Jst>> {
+-        let stored = self.store.as_ref().and_then(|store| store.last_start());
+-        self.records
+-            .last()
+-            .map(|(_, record)| record.start.timestamp)
+-            .or(stored)
++        match self.store {
++            Some(ref store) => store.last_start(),
++            None => self
++                .records
++                .last()
++                .map(|(_, record)| record.start.timestamp),
++        }
+     }
+ 
+     async fn all_records(&self) -> Result<Vec<TimeshiftRecordModel>, Error> {
+-        let mut records = match self.store {
++        // Only the saved records, if they are saved in a database.
++        let records = match self.store {
+             Some(ref store) => store.records().await?,
+-            None => IndexMap::new(),
++            None => self.records.clone(),
+         };
+-        records.extend(self.records.iter().map(|(id, r)| (*id, r.clone())));
+         Ok(records
+             .values()
+             .map(|r| r.get_model(self.config()))
+             .collect())
+     }
+ 
+-    // The one in memory is newer than the one in the database.
+     async fn find_record(&self, id: TimeshiftRecordId) -> Result<Option<TimeshiftRecord>, Error> {
+-        match (self.records.get(&id), &self.store) {
+-            (Some(record), _) => Ok(Some(record.clone())),
+-            (None, Some(store)) => store.record(id).await,
+-            (None, None) => Ok(None),
++        match self.store {
++            Some(ref store) => store.record(id).await,
++            None => Ok(self.records.get(&id).cloned()),
+         }
+     }
+ 
+@@ -1305,6 +1306,8 @@ mod tests {
+                         };
+                         json.handle_chunk(point.clone()).await;
+                         db.handle_chunk(point).await;
++                        // Only the saved records are listed, so they are compared after a chunk.
++                        assert_same(&json, &db).await;
+                     }
+                     for recorder in [&mut json, &mut db] {
+                         let event = EitEvent {
+@@ -1326,7 +1329,6 @@ mod tests {
+                                 .await;
+                         }
+                     }
+-                    assert_same(&json, &db).await;
+                     if k < *length {
+                         step += 1;
+                     }
+diff --git a/mirakc-core/src/timeshift/store.rs b/mirakc-core/src/timeshift/store.rs
+index fb3768a1..6afad2d9 100644
+--- a/mirakc-core/src/timeshift/store.rs
++++ b/mirakc-core/src/timeshift/store.rs
+@@ -2,7 +2,6 @@
+ //! `*.sqlite3`.  Only the records which have not been saved and the last one stay in memory.
+ //! Recorders which have the same data file share one database, as each one costs about 0.4 MiB.
+ 
+-use std::collections::HashSet;
+ use std::collections::VecDeque;
+ use std::path::Path;
+ use std::path::PathBuf;
+@@ -51,8 +50,6 @@ pub(super) struct TimeshiftStore {
+     count: usize,
+     first_start: Option<DateTime<Jst>>,
+     last_start: Option<DateTime<Jst>>,
+-    /// The records in memory which are in the database too.
+-    saved: HashSet<TimeshiftRecordId>,
+     saved_service: Option<String>,
+     /// The first point, if records have expired since the last saving.
+     purge: Option<TimeshiftPoint>,
+@@ -197,7 +194,6 @@ impl TimeshiftStore {
+             count,
+             first_start: first_start.map(time),
+             last_start: last_start.map(time),
+-            saved: loaded.last_record.iter().map(|record| record.id).collect(),
+             saved_point: loaded.points.back().map(|p| p.timestamp.timestamp_millis()),
+             saved_service: None,
+             purge: None,
+@@ -313,12 +309,11 @@ impl TimeshiftStore {
+         if buffer.len() > 1 {
+             buffer.drain(0..buffer.len() - 1);
+         }
+-        self.saved = buffer.keys().copied().collect();
+         Ok(())
+     }
+ 
+-    pub fn len(&self, buffer: &IndexMap<TimeshiftRecordId, TimeshiftRecord>) -> usize {
+-        self.count + buffer.keys().filter(|id| !self.saved.contains(id)).count()
++    pub fn len(&self) -> usize {
++        self.count
+     }
+ 
+     pub fn first_start(&self) -> Option<DateTime<Jst>> {
