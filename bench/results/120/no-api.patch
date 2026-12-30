@@ -1,0 +1,93 @@
+diff --git a/mirakc-core/src/epg/store.rs b/mirakc-core/src/epg/store.rs
+index fd08f61b..b8fe0e96 100644
+--- a/mirakc-core/src/epg/store.rs
++++ b/mirakc-core/src/epg/store.rs
+@@ -32,7 +32,7 @@ use crate::sqlite::Error;
+ use crate::sqlite::Result;
+ 
+ /// Stored in `PRAGMA user_version`.
+-const VERSION: i64 = 3;
++const VERSION: i64 = 4;
+ 
+ const SCHEMA: &str = "
+ CREATE TABLE segments (
+@@ -53,8 +53,7 @@ CREATE TABLE programs (
+     program_id INTEGER PRIMARY KEY,
+     service_id INTEGER NOT NULL,
+     seq INTEGER NOT NULL,
+-    data TEXT NOT NULL,
+-    api TEXT NOT NULL
++    data TEXT NOT NULL
+ ) STRICT;
+ CREATE INDEX programs_service_id ON programs (service_id, seq);
+ ";
+@@ -171,7 +170,7 @@ impl Store {
+         db.read(move |tx| {
+             let mut json = JsonArray::new();
+             let mut stmt =
+-                tx.prepare_cached("SELECT api FROM programs WHERE service_id = ?1 ORDER BY seq")?;
++                tx.prepare_cached("SELECT data FROM programs WHERE service_id = ?1 ORDER BY seq")?;
+             for service_id in service_ids.iter() {
+                 if let Some(programs) = unsaved.get(service_id) {
+                     for program in programs.values() {
+@@ -181,7 +180,8 @@ impl Store {
+                 }
+                 let mut rows = stmt.query([service_id.value() as i64])?;
+                 while let Some(row) = rows.next()? {
+-                    json.push(row.get_ref(0)?.as_str()?.as_bytes());
++                    let program = parse_program(row.get_ref(0)?.as_str()?)?;
++                    json.push(&program_json(&program).map_err(to_sql_error)?);
+                 }
+             }
+             Ok(json.finish())
+@@ -192,9 +192,10 @@ impl Store {
+     pub async fn program_json(&self, program_id: ProgramId) -> Result<Option<Vec<u8>>> {
+         self.db
+             .read(move |tx| {
+-                tx.prepare_cached("SELECT api FROM programs WHERE program_id = ?1")?
++                tx.prepare_cached("SELECT data FROM programs WHERE program_id = ?1")?
+                     .query_row([program_id.value() as i64], |row| {
+-                        Ok(row.get_ref(0)?.as_str()?.as_bytes().to_vec())
++                        let program = parse_program(row.get_ref(0)?.as_str()?)?;
++                        program_json(&program).map_err(to_sql_error)
+                     })
+                     .optional()
+             })
+@@ -380,9 +381,9 @@ fn write_programs(tx: &Transaction<'_>, schedule: &EpgSchedule) -> rusqlite::Res
+         })?
+         .collect::<rusqlite::Result<_>>()?;
+     let mut upsert = tx.prepare_cached(
+-        "INSERT INTO programs (program_id, service_id, seq, data, api) \
+-         VALUES (?1, ?2, ?3, ?4, ?5) \
+-         ON CONFLICT DO UPDATE SET seq = excluded.seq, data = excluded.data, api = excluded.api",
++        "INSERT INTO programs (program_id, service_id, seq, data) \
++         VALUES (?1, ?2, ?3, ?4) \
++         ON CONFLICT DO UPDATE SET seq = excluded.seq, data = excluded.data",
+     )?;
+     for (seq, program) in schedule.programs.values().enumerate() {
+         let program_id = program.id.value() as i64;
+@@ -398,14 +399,11 @@ fn write_programs(tx: &Transaction<'_>, schedule: &EpgSchedule) -> rusqlite::Res
+                 continue;
+             }
+         }
+-        let api = program_json(program).map_err(to_sql_error)?;
+-        let api = String::from_utf8(api).expect("JSON is UTF-8");
+         upsert.execute(params![
+             program_id,
+             schedule.service_id.value() as i64,
+             seq,
+-            data,
+-            api
++            data
+         ])?;
+     }
+     let mut delete = tx.prepare_cached("DELETE FROM programs WHERE program_id = ?1")?;
+@@ -432,7 +430,7 @@ fn migrate(conn: &mut Connection) -> Result<()> {
+         }
+         1 => tx.execute_batch(PROGRAMS_SCHEMA)?,
+         // The programs are made again from the sections.
+-        2 => {
++        2 | 3 => {
+             tx.execute_batch("DROP TABLE programs")?;
+             tx.execute_batch(PROGRAMS_SCHEMA)?;
+         }

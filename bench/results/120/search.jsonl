@@ -1,0 +1,16 @@
+{"config": "d3", "bytes": 86462464}
+{"config": "generated", "bytes": 87412736}
+{"config": "stored", "bytes": 87633920}
+{"query": "range_6h", "config": "d3", "rows": 462, "median_ms": 52.622, "plan": ["SCAN programs"]}
+{"query": "range_6h", "config": "generated", "rows": 462, "median_ms": 1.111, "plan": ["SEARCH programs USING INDEX programs_start_at (start_at>? AND start_at<?)"]}
+{"query": "range_6h", "config": "stored", "rows": 462, "median_ms": 1.1, "plan": ["SEARCH programs USING INDEX programs_start_at (start_at>? AND start_at<?)"]}
+{"query": "on_air", "config": "d3", "rows": 64, "median_ms": 53.237, "plan": ["SCAN programs"]}
+{"query": "on_air", "config": "generated", "rows": 64, "median_ms": 4.213, "plan": ["SEARCH programs USING INDEX programs_start_at (start_at>? AND start_at<?)"]}
+{"query": "on_air", "config": "stored", "rows": 64, "median_ms": 1.504, "plan": ["SEARCH programs USING INDEX programs_start_at (start_at>? AND start_at<?)"]}
+{"query": "title_data", "config": "d3", "rows": 2104, "median_ms": 39.962, "plan": ["SCAN programs"]}
+{"query": "title_data", "config": "generated", "rows": 2104, "median_ms": 40.235, "plan": ["SCAN programs"]}
+{"query": "title_data", "config": "stored", "rows": 2104, "median_ms": 17.989, "plan": ["SCAN programs"]}
+{"query": "title_ids", "config": "d3", "rows": 2104, "median_ms": 36.446, "plan": ["SCAN programs"]}
+{"query": "title_ids", "config": "generated", "rows": 2104, "median_ms": 36.96, "plan": ["SCAN programs"]}
+{"query": "title_ids", "config": "stored", "rows": 2104, "median_ms": 14.924, "plan": ["SCAN programs"]}
+{"sqlite": "3.45.1"}
