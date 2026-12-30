@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt;
 use std::fs::File;
+use std::future::Future;
 use std::io::BufReader;
 use std::path::Path;
 use std::sync::Arc;
@@ -23,6 +24,7 @@ use chrono::NaiveDate;
 use chrono_jst::Jst;
 use chrono_jst::serde::duration_milliseconds_option;
 use chrono_jst::serde::ts_milliseconds_option;
+use futures::future::BoxFuture;
 use indexmap::IndexMap;
 use itertools::Itertools;
 use serde::Deserialize;
@@ -826,10 +828,42 @@ where
         _ctx: &mut Context<Self>,
     ) -> <QueryProgramsReader as Message>::Reply {
         tracing::debug!(msg.name = "QueryProgramsReader");
+        let actor = (store::db_arch() == "actor").then(|| {
+            let addr = _ctx.address().clone();
+            let run: RunThroughActor = Arc::new(move |job| {
+                let addr = addr.clone();
+                Box::pin(async move {
+                    let _ = addr.call(RunInActor(job)).await;
+                })
+            });
+            run
+        });
         ProgramsReader {
             programs: self.programs.clone(),
             store: self.store.clone(),
+            actor,
         }
+    }
+}
+
+// PoC for #94: reads the database while the actor waits, as if the actor owned the connection.
+
+type Job = BoxFuture<'static, ()>;
+type RunThroughActor = Arc<dyn Fn(Job) -> Job + Send + Sync>;
+
+#[derive(Message)]
+#[reply(())]
+struct RunInActor(Job);
+
+#[async_trait]
+impl<T> Handler<RunInActor> for Epg<T>
+where
+    T: Clone + Send + Sync + 'static,
+    T: Call<StartStreaming>,
+    T: TriggerFactory<StopStreaming>,
+{
+    async fn handle(&mut self, msg: RunInActor, _ctx: &mut Context<Self>) {
+        msg.0.await;
     }
 }
 
@@ -838,6 +872,23 @@ pub struct ProgramsReader {
     // The programs which are not in the database.
     programs: HashMap<ServiceId, Arc<IndexMap<Eid, EpgProgram>>>,
     store: Option<Store>,
+    actor: Option<RunThroughActor>,
+}
+
+async fn run_read<R: Send + 'static>(
+    actor: Option<RunThroughActor>,
+    read: impl Future<Output = crate::sqlite::Result<R>> + Send + 'static,
+) -> Result<R, Error> {
+    let Some(run) = actor else {
+        return Ok(read.await.map_err(anyhow::Error::from)?);
+    };
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    run(Box::pin(async move {
+        let _ = sender.send(read.await);
+    }))
+    .await;
+    let result = receiver.await.map_err(anyhow::Error::from)?;
+    Ok(result.map_err(anyhow::Error::from)?)
 }
 
 impl ProgramsReader {
@@ -845,16 +896,20 @@ impl ProgramsReader {
         ProgramsReader {
             programs,
             store: None,
+            actor: None,
         }
     }
 
     /// Returns the JSON array of the programs of the services in the order of `service_ids`.
     pub async fn read_json(self, service_ids: Vec<ServiceId>) -> Result<Vec<u8>, Error> {
         match self.store {
-            Some(store) => Ok(store
-                .programs_json(service_ids, self.programs)
+            Some(store) => {
+                let programs = self.programs;
+                run_read(self.actor, async move {
+                    store.programs_json(service_ids, programs).await
+                })
                 .await
-                .map_err(anyhow::Error::from)?),
+            }
             None => {
                 let mut json = JsonArray::new();
                 for programs in service_ids.iter().filter_map(|id| self.programs.get(id)) {
@@ -872,10 +927,13 @@ impl ProgramsReader {
         let (service_id, eid) = program_id.into();
         let json = match (self.programs.get(&service_id), self.store) {
             (Some(programs), _) => programs.get(&eid).map(store::program_json).transpose()?,
-            (None, Some(store)) => store
-                .program_json(program_id)
-                .await
-                .map_err(anyhow::Error::from)?,
+            (None, Some(store)) => {
+                run_read(
+                    self.actor,
+                    async move { store.program_json(program_id).await },
+                )
+                .await?
+            }
             (None, None) => None,
         };
         json.ok_or(Error::ProgramNotFound)
@@ -887,10 +945,13 @@ impl ProgramsReader {
         service_ids: Vec<ServiceId>,
     ) -> Result<Vec<Arc<IndexMap<Eid, EpgProgram>>>, Error> {
         match self.store {
-            Some(store) => Ok(store
-                .programs_of_services(service_ids, self.programs)
+            Some(store) => {
+                let programs = self.programs;
+                run_read(self.actor, async move {
+                    store.programs_of_services(service_ids, programs).await
+                })
                 .await
-                .map_err(anyhow::Error::from)?),
+            }
             None => Ok(service_ids
                 .iter()
                 .map(|service_id| self.programs.get(service_id).cloned().unwrap_or_default())
@@ -1824,6 +1885,7 @@ mod tests {
         let reader = ProgramsReader {
             programs: Default::default(),
             store: epg.store.clone(),
+            actor: None,
         };
         let expected = programs
             .values()

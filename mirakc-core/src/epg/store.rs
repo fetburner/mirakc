@@ -27,6 +27,7 @@ use crate::models::Eid;
 use crate::models::MirakurunProgram;
 use crate::models::ProgramId;
 use crate::models::ServiceId;
+use crate::sqlite::Arch;
 use crate::sqlite::Database;
 use crate::sqlite::Error;
 use crate::sqlite::Result;
@@ -84,13 +85,23 @@ pub(super) struct Store {
 
 impl Store {
     pub fn open(path: &Path, config: &SqliteConfig) -> Result<Self> {
-        // `cache_size` is the total of all the connections of both.
-        let config = SqliteConfig {
-            cache_size: config.cache_size / 2,
-            ..config.clone()
+        let arch = match db_arch().as_str() {
+            "d3" => {
+                // `cache_size` is the total of all the connections of both.
+                let config = SqliteConfig {
+                    cache_size: config.cache_size / 2,
+                    ..config.clone()
+                };
+                let db = Database::open_with(path, &config, migrate)?;
+                let bulk = Database::open_with(path, &config, migrate)?;
+                return Ok(Store { db, bulk });
+            }
+            "rw" => Arch::Split,
+            "one" => Arch::Single,
+            _ => Arch::Blocking,
         };
-        let db = Database::open_with(path, &config, migrate)?;
-        let bulk = Database::open_with(path, &config, migrate)?;
+        let db = Database::open_arch(path, config, migrate, arch)?;
+        let bulk = db.clone();
         Ok(Store { db, bulk })
     }
 
@@ -324,6 +335,12 @@ impl Store {
             })
             .await
     }
+}
+
+/// How the database of the EPG is used: `d3`, `rw`, `one`, `blocking` or `actor`.  The
+/// environment variable is only for measuring (#94).
+pub(super) fn db_arch() -> String {
+    std::env::var("MIRAKC_EPG_DB_ARCH").unwrap_or_else(|_| "d3".to_string())
 }
 
 fn read_programs(

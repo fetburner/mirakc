@@ -7,6 +7,7 @@
 //! holds the only connection that writes, so that neither a slow write nor a checkpoint blocks the
 //! async runtime.
 
+mod blocking;
 mod schema;
 mod worker;
 
@@ -21,7 +22,45 @@ use rusqlite::TransactionBehavior;
 use crate::config::SqliteConfig;
 use crate::config::SqliteJournalMode;
 use crate::config::SqliteSynchronous;
+use blocking::Blocking;
 use worker::Worker;
+
+/// How the connections of a database are used.  Only for measuring (#94).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Arch {
+    /// A writer and a reader, each on its own thread.
+    Split,
+    /// A connection on a thread.
+    Single,
+    /// A connection which runs the jobs with `spawn_blocking()`.
+    Blocking,
+}
+
+#[derive(Clone)]
+enum Runner {
+    Thread(Arc<Worker>),
+    Blocking(Arc<Blocking>),
+}
+
+impl Runner {
+    async fn run<T, F>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        match self {
+            Runner::Thread(worker) => worker.run(f).await,
+            Runner::Blocking(blocking) => blocking.run(f).await,
+        }
+    }
+
+    async fn shutdown(&self) {
+        match self {
+            Runner::Thread(worker) => worker.shutdown().await,
+            Runner::Blocking(blocking) => blocking.shutdown().await,
+        }
+    }
+}
 
 /// How long a connection waits for a lock held by another one.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -73,8 +112,8 @@ pub struct Database {
 
 struct Inner {
     // Fields are dropped in this order.  The writer is closed last, so that it can checkpoint.
-    reader: Worker,
-    writer: Worker,
+    reader: Runner,
+    writer: Runner,
     writer_pragmas: Pragmas,
     reader_pragmas: Pragmas,
 }
@@ -94,23 +133,53 @@ impl Database {
         config: &SqliteConfig,
         migrate: fn(&mut Connection) -> Result<()>,
     ) -> Result<Self> {
-        // The page cache is shared out between the writer and the reader.
-        let cache_kib = (config.cache_size / 2 / 1024).max(1) as i64;
+        Self::open_arch(path, config, migrate, Arch::Split)
+    }
+
+    pub(crate) fn open_arch(
+        path: &Path,
+        config: &SqliteConfig,
+        migrate: fn(&mut Connection) -> Result<()>,
+        arch: Arch,
+    ) -> Result<Self> {
+        // The page cache is shared out between the connections.
+        let connections = if arch == Arch::Split { 2 } else { 1 };
+        let cache_kib = (config.cache_size / connections / 1024).max(1) as i64;
 
         let mut writer = Connection::open(path)?;
         writer.busy_timeout(BUSY_TIMEOUT)?;
         set_journal_mode(&writer, config.journal_mode)?;
         set_connection_pragmas(&writer, config, cache_kib)?;
         migrate(&mut writer)?;
-
-        let reader = Connection::open(path)?;
-        reader.busy_timeout(BUSY_TIMEOUT)?;
-        set_connection_pragmas(&reader, config, cache_kib)?;
-        reader.pragma_update(None, "query_only", true)?;
-
         let writer_pragmas = Pragmas::query(&writer)?;
-        let reader_pragmas = Pragmas::query(&reader)?;
-        tracing::info!(?path, ?writer_pragmas, ?reader_pragmas, "Opened a database");
+
+        let (writer, reader, reader_pragmas) = match arch {
+            Arch::Split => {
+                let reader = Connection::open(path)?;
+                reader.busy_timeout(BUSY_TIMEOUT)?;
+                set_connection_pragmas(&reader, config, cache_kib)?;
+                reader.pragma_update(None, "query_only", true)?;
+                let reader_pragmas = Pragmas::query(&reader)?;
+                let reader = Runner::Thread(Arc::new(Worker::spawn("sqlite-reader", reader)?));
+                let writer = Runner::Thread(Arc::new(Worker::spawn("sqlite-writer", writer)?));
+                (writer, reader, reader_pragmas)
+            }
+            Arch::Single => {
+                let writer = Runner::Thread(Arc::new(Worker::spawn("sqlite", writer)?));
+                (writer.clone(), writer, writer_pragmas.clone())
+            }
+            Arch::Blocking => {
+                let writer = Runner::Blocking(Arc::new(Blocking::new(writer)));
+                (writer.clone(), writer, writer_pragmas.clone())
+            }
+        };
+        tracing::info!(
+            ?path,
+            ?arch,
+            ?writer_pragmas,
+            ?reader_pragmas,
+            "Opened a database"
+        );
         if !is_durable(config) {
             tracing::warn!(
                 ?path,
@@ -120,8 +189,8 @@ impl Database {
 
         Ok(Database {
             inner: Arc::new(Inner {
-                reader: Worker::spawn("sqlite-reader", reader)?,
-                writer: Worker::spawn("sqlite-writer", writer)?,
+                reader,
+                writer,
                 writer_pragmas,
                 reader_pragmas,
             }),
@@ -367,7 +436,7 @@ mod tests {
                     .await
             }));
         }
-        while db.inner.writer.queued() < NUM_WRITES {
+        while queued(&db) < NUM_WRITES {
             tokio::task::yield_now().await;
         }
 
@@ -515,6 +584,48 @@ mod tests {
         let (version, compile_options) = query_library_info().unwrap();
         assert_eq!(version, rusqlite::version());
         assert!(!compile_options.is_empty());
+    }
+
+    fn queued(db: &Database) -> usize {
+        match db.inner.writer {
+            Runner::Thread(ref worker) => worker.queued(),
+            Runner::Blocking(_) => unreachable!(),
+        }
+    }
+
+    // The behaviors which the callers depend on, for each of the ways to use connections.
+    #[test(tokio::test)]
+    async fn test_arch() {
+        for arch in [Arch::Split, Arch::Single, Arch::Blocking] {
+            let temp_dir = TempDir::new().unwrap();
+            let path = temp_dir.path().join("test.db");
+            let config = SqliteConfig {
+                synchronous: SqliteSynchronous::Extra,
+                ..Default::default()
+            };
+            let db = Database::open_arch(&path, &config, schema::migrate, arch).unwrap();
+            db.write(|tx| insert_record(tx, "1")).await.unwrap();
+            // Rolled back.
+            assert!(db.write(|tx| insert_record(tx, "1")).await.is_err());
+            assert_eq!(db.read(|tx| count_records(tx)).await.unwrap(), 1);
+
+            // A started write is finished even if the caller gives up.
+            let (started, release, write) = blocked_write(&db);
+            started.await.unwrap();
+            write.abort();
+            assert!(write.await.unwrap_err().is_cancelled());
+            let close = tokio::spawn({
+                let db = db.clone();
+                async move { db.close().await }
+            });
+            release.send(()).unwrap();
+            close.await.unwrap();
+
+            let result = db.write(|tx| insert_record(tx, "late")).await;
+            assert_matches!(result, Err(Error::Closed), "{arch:?}");
+            let conn = Connection::open(&path).unwrap();
+            assert_eq!(count_records(&conn).unwrap(), 2, "{arch:?}");
+        }
     }
 
     fn open(path: &Path, journal_mode: SqliteJournalMode) -> Database {
