@@ -12,6 +12,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use chrono::Datelike;
+use chrono::NaiveDate;
 use indexmap::IndexMap;
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
@@ -32,15 +34,15 @@ use crate::sqlite::Error;
 use crate::sqlite::Result;
 
 /// Stored in `PRAGMA user_version`.
-const VERSION: i64 = 3;
+const VERSION: i64 = 4;
 
 const SCHEMA: &str = "
 CREATE TABLE segments (
     service_id INTEGER NOT NULL,
-    unit INTEGER NOT NULL,
+    day INTEGER NOT NULL,
     segment INTEGER NOT NULL,
     data TEXT NOT NULL,
-    PRIMARY KEY (service_id, unit, segment)
+    PRIMARY KEY (service_id, day, segment)
 ) STRICT;
 CREATE TABLE meta (key TEXT PRIMARY KEY) STRICT;
 ";
@@ -62,7 +64,7 @@ CREATE INDEX programs_service_id ON programs (service_id, seq);
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) struct SegmentKey {
     pub service_id: ServiceId,
-    pub unit: usize,
+    pub date: NaiveDate,
     pub segment: usize,
 }
 
@@ -216,31 +218,33 @@ impl Store {
             .await
     }
 
-    /// Returns an empty schedule if the service has no rows.
-    pub async fn load(&self, service_id: ServiceId) -> Result<EpgSchedule> {
+    /// Returns the sections from the day before `today`, which is empty if there is none.
+    pub async fn load(&self, service_id: ServiceId, today: NaiveDate) -> Result<EpgSchedule> {
         self.db
             .read(move |tx| {
                 let mut schedule = EpgSchedule::new(service_id);
                 let mut stmt = tx.prepare_cached(
-                    "SELECT unit, segment, data FROM segments WHERE service_id = ?1",
+                    "SELECT day, segment, data FROM segments \
+                     WHERE service_id = ?1 AND day >= ?2",
                 )?;
-                let mut rows = stmt.query([service_id.value() as i64])?;
+                let since = i64::from(today.num_days_from_ce()) - 1;
+                let mut rows = stmt.query(params![service_id.value() as i64, since])?;
                 while let Some(row) = rows.next()? {
-                    let unit: usize = row.get::<_, i64>(0)? as usize;
+                    let day = row.get::<_, i32>(0)?;
+                    let Some(date) = NaiveDate::from_num_days_from_ce_opt(day) else {
+                        continue;
+                    };
                     let segment: usize = row.get::<_, i64>(1)? as usize;
                     let data = row.get_ref(2)?.as_str()?;
                     let data: EpgSegment = match serde_json::from_str(data) {
                         Ok(data) => data,
                         Err(err) => {
-                            tracing::warn!(%err, %service_id, unit, segment, "Ignore a broken row");
+                            tracing::warn!(%err, %service_id, %date, segment, "Ignore a broken row");
                             continue;
                         }
                     };
-                    let slot = schedule
-                        .units
-                        .get_mut(unit)
-                        .and_then(|unit| unit.segments.get_mut(segment));
-                    if let Some(slot) = slot {
+                    let unit = schedule.units.entry(date).or_default();
+                    if let Some(slot) = unit.segments.get_mut(segment) {
                         *slot = data;
                     }
                 }
@@ -262,21 +266,26 @@ impl Store {
                 if programs {
                     write_programs(tx, &schedule)?;
                 }
+                tx.prepare_cached("DELETE FROM segments WHERE service_id = ?1 AND day < ?2")?
+                    .execute(params![
+                        schedule.service_id.value() as i64,
+                        i64::from(schedule.today.num_days_from_ce()) - 1
+                    ])?;
                 let mut upsert = tx.prepare_cached(
-                    "INSERT INTO segments (service_id, unit, segment, data) \
+                    "INSERT INTO segments (service_id, day, segment, data) \
                      VALUES (?1, ?2, ?3, ?4) \
                      ON CONFLICT DO UPDATE SET data = excluded.data",
                 )?;
                 for key in segments.iter() {
                     // Serialized one by one, so that only one of them is in memory.
                     let data =
-                        serde_json::to_string(&schedule.units[key.unit].segments[key.segment])
+                        serde_json::to_string(&schedule.units[&key.date].segments[key.segment])
                             .map_err(|err| {
                                 rusqlite::Error::ToSqlConversionFailure(Box::new(err))
                             })?;
                     upsert.execute(params![
                         key.service_id.value() as i64,
-                        key.unit as i64,
+                        key.date.num_days_from_ce(),
                         key.segment as i64,
                         data,
                     ])?;

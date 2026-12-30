@@ -8,6 +8,7 @@ mod store;
 #[cfg(test)]
 pub(crate) mod stub;
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt;
@@ -18,6 +19,7 @@ use std::sync::Arc;
 
 use actlet::prelude::*;
 use chrono::DateTime;
+use chrono::Days;
 use chrono::Duration;
 use chrono::NaiveDate;
 use chrono_jst::Jst;
@@ -187,7 +189,7 @@ impl<T> Epg<T> {
         if !self.schedules.contains_key(&service_id) {
             // An empty schedule in place of one which cannot be read would remove programs, so
             // this collection is discarded.
-            match self.store.load(service_id).await {
+            match self.store.load(service_id, today).await {
                 Ok(schedule) => {
                     self.schedules.insert(service_id, Arc::new(schedule));
                 }
@@ -195,7 +197,7 @@ impl<T> Epg<T> {
             }
         }
         if let Some(sched) = self.schedules.get_mut(&service_id) {
-            Arc::make_mut(sched).update_start_index(today);
+            Arc::make_mut(sched).update_today(today);
         }
     }
 
@@ -208,10 +210,10 @@ impl<T> Epg<T> {
         if !sched.is_changed_by(&section) {
             return;
         }
-        let (unit, segment) = Arc::make_mut(sched).update(section);
+        let (date, segment) = Arc::make_mut(sched).update(section);
         self.changed.insert(SegmentKey {
             service_id,
-            unit,
+            date,
             segment,
         });
     }
@@ -1007,91 +1009,60 @@ fn remove_database(path: &Path) {
 
 // EpgSchedule holds sections of H-EIT[schedule basic] and H-EIT[schedule extended]
 // for a particular service.  See ARIB TR-B14 for details.
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone)]
 struct EpgSchedule {
     service_id: ServiceId,
-    // EpgScheduleUnits are stored in chronological order.
-    units: [EpgScheduleUnit; Self::MAX_DAYS],
-    #[serde(skip)]
-    start_index: usize, // used for implementing a ring buffer on `units`.
-    #[serde(skip)]
+    // From yesterday to the last day which EIT[schedule] covers.
+    units: BTreeMap<NaiveDate, EpgScheduleUnit>,
+    // The day when the current collection started, which the table IDs are relative to.
+    today: NaiveDate,
     programs: Arc<IndexMap<Eid, EpgProgram>>,
     // Whether `programs` has been made from the current sections.
-    #[serde(skip)]
     collected: bool,
 }
 
 impl EpgSchedule {
-    const MAX_DAYS: usize = 9;
-
     fn new(service_id: ServiceId) -> Self {
         EpgSchedule {
             service_id,
             units: Default::default(),
-            start_index: 0,
+            today: Default::default(),
             programs: Default::default(),
             collected: false,
         }
     }
 
-    fn update_start_index(&mut self, today: NaiveDate) {
-        let result = self
-            .units
-            .iter()
-            .map(|unit| unit.date())
-            .enumerate()
-            .filter_map(|(index, date)| date.map(|date| (index, date)))
-            .min_by_key(|(_, date)| *date);
-
-        match result {
-            Some((index, date)) => {
-                let delta = (today - date).num_days();
-                let delta = delta % (Self::MAX_DAYS as i64);
-                // `delta` may be a negative value.
-                let delta = if delta >= 0 {
-                    delta as usize
-                } else {
-                    (delta + (Self::MAX_DAYS as i64)) as usize
-                };
-                self.start_index = (index + delta) % Self::MAX_DAYS;
-                debug_assert!((0..Self::MAX_DAYS).contains(&self.start_index));
-            }
-            None => self.start_index = 0,
-        }
+    fn update_today(&mut self, today: NaiveDate) {
+        self.today = today;
+        self.units.retain(|&date, _| date + Days::new(1) >= today);
     }
 
-    fn unit_of(&self, section: &EitSection) -> usize {
-        (self.start_index + section.unit_index()) % Self::MAX_DAYS
+    fn date_of(&self, section: &EitSection) -> NaiveDate {
+        self.today + Days::new(section.unit_index() as u64)
     }
 
     fn is_changed_by(&self, section: &EitSection) -> bool {
-        let unit = &self.units[self.unit_of(section)];
-        unit.segments[section.segment_index_in_unit()].is_changed_by(section)
+        self.units.get(&self.date_of(section)).is_none_or(|unit| {
+            unit.segments[section.segment_index_in_unit()].is_changed_by(section)
+        })
     }
 
-    /// Returns the indexes of the unit and the segment which have been updated.
-    fn update(&mut self, section: EitSection) -> (usize, usize) {
-        let i = self.unit_of(&section);
+    /// Returns the date of the unit and the index of the segment which have been updated.
+    fn update(&mut self, section: EitSection) -> (NaiveDate, usize) {
+        let date = self.date_of(&section);
         let segment = section.segment_index_in_unit();
-        self.units[i].update(section);
+        self.units.entry(date).or_default().update(section);
         self.collected = false;
-        (i, segment)
+        (date, segment)
     }
 
     fn collect_programs(&mut self) {
         let service_id = self.service_id;
-        // Start from the previous day in order to collect programs in chronological order.
-        let start_index = if self.start_index > 0 {
-            self.start_index - 1
-        } else {
-            Self::MAX_DAYS - 1
-        };
         // Pre-allocate the buffer with the previous size in order to reduce the number of re-allocations.
         let mut programs = IndexMap::with_capacity(self.programs.len());
-        for n in 0..Self::MAX_DAYS {
-            let i = (start_index + n) % Self::MAX_DAYS;
-            self.units[i].collect_programs(service_id, &mut programs);
+        // In chronological order.
+        for unit in self.units.values() {
+            unit.collect_programs(service_id, &mut programs);
         }
         programs.shrink_to_fit();
         self.programs = Arc::new(programs);
@@ -1109,10 +1080,6 @@ struct EpgScheduleUnit {
 impl EpgScheduleUnit {
     // 8 segments are used for 1 day.
     const NUM_SEGMENTS: usize = 8;
-
-    fn date(&self) -> Option<NaiveDate> {
-        self.segments.iter().find_map(|segment| segment.date())
-    }
 
     fn update(&mut self, section: EitSection) {
         let i = section.segment_index_in_unit();
@@ -1140,13 +1107,6 @@ struct EpgSegment {
 
 impl EpgSegment {
     const NUM_SECTIONS: usize = 8;
-
-    fn date(&self) -> Option<NaiveDate> {
-        self.basic_sections
-            .iter()
-            .filter_map(|section| section.as_ref())
-            .find_map(|section| section.date())
-    }
 
     // Whether `update()` changes anything.
     fn is_changed_by(&self, section: &EitSection) -> bool {
@@ -1203,12 +1163,6 @@ struct EpgSection {
 }
 
 impl EpgSection {
-    fn date(&self) -> Option<NaiveDate> {
-        self.events
-            .first()
-            .map(|event| event.start_time().unwrap().date_naive())
-    }
-
     fn collect_programs(&self, service_id: ServiceId, programs: &mut IndexMap<Eid, EpgProgram>) {
         let events = self
             .events
@@ -1413,7 +1367,6 @@ impl EitSection {
 mod tests {
     use super::*;
     use assert_matches::assert_matches;
-    use chrono::Datelike;
     use test_log::test;
 
     #[test(tokio::test)]
@@ -1772,33 +1725,24 @@ mod tests {
     }
 
     #[test]
-    fn test_epg_schedule_update_start_index() {
+    fn test_epg_schedule_update_today() {
         let id = ServiceId::from((1, 2));
+        let today = Jst::today();
         let mut sched = EpgSchedule::new(id);
-        assert_eq!(sched.start_index, 0);
-        assert!(sched.units.iter().all(|unit| unit.date().is_none()));
-
-        sched.update_start_index(Jst::today());
-        assert_eq!(sched.start_index, 0);
-
-        let mut date = Jst::today();
-        for unit in sched.units.iter_mut().take(EpgSchedule::MAX_DAYS) {
-            unit.segments[0].basic_sections[0] = Some(create_epg_section(date));
-            assert_matches!(unit.date(), Some(v) => assert_eq!(v, date));
-            date = date.succ_opt().unwrap();
+        for days in 0..8 {
+            sched
+                .units
+                .insert(today + Days::new(days), Default::default());
         }
 
-        sched.update_start_index(Jst::today());
-        assert_eq!(sched.start_index, 0);
-
-        sched.update_start_index(Jst::today().succ_opt().unwrap());
-        assert_eq!(sched.start_index, 1);
-
-        sched.update_start_index(Jst::today().pred_opt().unwrap());
-        assert_eq!(sched.start_index, 8);
-
-        sched.update_start_index(date); // today + 9 days
-        assert_eq!(sched.start_index, 0);
+        // Yesterday is kept.
+        sched.update_today(today + Days::new(1));
+        assert_eq!(sched.units.len(), 8);
+        sched.update_today(today + Days::new(2));
+        assert_eq!(sched.units.len(), 7);
+        // Nothing is left after a long stop.
+        sched.update_today(today + Days::new(10));
+        assert!(sched.units.is_empty());
     }
 
     #[test]
@@ -1817,7 +1761,7 @@ mod tests {
             version_number: 1,
             events: Vec::new(),
         });
-        assert!(sched.units[0].segments[0].basic_sections[0].is_some());
+        assert!(sched.units[&sched.today].segments[0].basic_sections[0].is_some());
 
         let mut sched = EpgSchedule::new(id);
         sched.update(EitSection {
@@ -1831,23 +1775,8 @@ mod tests {
             version_number: 1,
             events: Vec::new(),
         });
-        assert!(sched.units[4].segments[0].basic_sections[0].is_some());
-
-        let mut sched = EpgSchedule::new(id);
-        sched.start_index = 5;
-        sched.update(EitSection {
-            original_network_id: id.nid(),
-            transport_stream_id: 0.into(),
-            service_id: id.sid(),
-            table_id: 0x51, // unit-index(4)
-            section_number: 0x00,
-            last_section_number: 0xF8,
-            segment_last_section_number: 0x00,
-            version_number: 1,
-            events: Vec::new(),
-        });
-        // The unit-index of the section must wrap around to 0.
-        assert!(sched.units[0].segments[0].basic_sections[0].is_some());
+        let date = sched.today + Days::new(4);
+        assert!(sched.units[&date].segments[0].basic_sections[0].is_some());
     }
 
     #[test]
@@ -1885,25 +1814,6 @@ mod tests {
 
     fn create_epg_service(id: ServiceId, channel_type: ChannelType) -> EpgService {
         service!(id, "Service", channel!("Ch", channel_type, "ch"))
-    }
-
-    fn create_epg_section(date: NaiveDate) -> EpgSection {
-        let start_time = date
-            .and_hms_opt(0, 0, 0)
-            .unwrap()
-            .and_local_timezone(Jst)
-            .unwrap()
-            .timestamp_millis();
-        EpgSection {
-            version: 1,
-            events: vec![EitEvent {
-                event_id: (date.day() as u16).into(),
-                start_time: Some(start_time),
-                duration: Some(30 * 60000), // 30min
-                scrambled: false,
-                descriptors: Vec::new(),
-            }],
-        }
     }
 
     fn create_epg_with_cache_dir(cache_dir: &Path) -> Epg<TunerManagerStub> {
@@ -1959,14 +1869,14 @@ mod tests {
     async fn saved_version(cache_dir: &Path, id: ServiceId) -> Option<u8> {
         let path = cache_dir.join("epg.sqlite3");
         let store = Store::open(&path, &Config::default().epg.sqlite).unwrap();
-        let schedule = store.load(id).await.unwrap();
-        schedule.units[0].segments[0].basic_sections[0]
+        let schedule = store.load(id, Jst::today()).await.unwrap();
+        schedule.units.values().next()?.segments[0].basic_sections[0]
             .as_ref()
             .map(|section| section.version)
     }
 
     fn memory_version(epg: &Epg<TunerManagerStub>, id: ServiceId) -> u8 {
-        epg.schedules[&id].units[0].segments[0].basic_sections[0]
+        epg.schedules[&id].units.values().next().unwrap().segments[0].basic_sections[0]
             .as_ref()
             .unwrap()
             .version
