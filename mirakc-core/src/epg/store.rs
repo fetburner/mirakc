@@ -55,14 +55,13 @@ CREATE TABLE programs (
     seq INTEGER NOT NULL,
     data TEXT NOT NULL,
     api TEXT NOT NULL,
-    start_at INTEGER GENERATED ALWAYS AS (json_extract(data, '$.start_at')) VIRTUAL,
+    start_at INTEGER GENERATED ALWAYS AS (json_extract(data, '$.start_at')) STORED,
     end_at INTEGER GENERATED ALWAYS AS
-        (json_extract(data, '$.start_at') + json_extract(data, '$.duration')) VIRTUAL,
-    name TEXT GENERATED ALWAYS AS (json_extract(data, '$.name')) VIRTUAL
+        (json_extract(data, '$.start_at') + json_extract(data, '$.duration')) STORED,
+    name TEXT GENERATED ALWAYS AS (json_extract(data, '$.name')) STORED
 ) STRICT;
 CREATE INDEX programs_service_id ON programs (service_id, seq);
 CREATE INDEX programs_start_at ON programs (start_at);
-CREATE INDEX programs_name ON programs (name);
 ";
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
