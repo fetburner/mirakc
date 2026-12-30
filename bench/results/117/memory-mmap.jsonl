@@ -1,0 +1,12 @@
+{"config": "d3", "cache_dir": false, "scenario": "memory", "round": 0, "idle_pss_kib": 77332, "collected_pss_kib": 85273, "loaded_pss_kib": 89533, "peak_rss_kib": 106516, "collections": 7, "clean_stop": true}
+{"config": "d3", "cache_dir": true, "scenario": "memory", "round": 0, "idle_pss_kib": 21891, "collected_pss_kib": 30853, "loaded_pss_kib": 31714, "peak_rss_kib": 53852, "collections": 5, "clean_stop": true}
+{"config": "d11a", "cache_dir": false, "scenario": "memory", "round": 0, "idle_pss_kib": 112154, "collected_pss_kib": 111907, "loaded_pss_kib": 113079, "peak_rss_kib": 132480, "collections": 7, "clean_stop": true}
+{"config": "d11a", "cache_dir": true, "scenario": "memory", "round": 0, "idle_pss_kib": 22363, "collected_pss_kib": 30231, "loaded_pss_kib": 31259, "peak_rss_kib": 53336, "collections": 5, "clean_stop": true}
+{"config": "d3", "cache_dir": true, "scenario": "memory", "round": 1, "idle_pss_kib": 20990, "collected_pss_kib": 29567, "loaded_pss_kib": 30659, "peak_rss_kib": 52704, "collections": 5, "clean_stop": true}
+{"config": "d11a", "cache_dir": false, "scenario": "memory", "round": 1, "idle_pss_kib": 111438, "collected_pss_kib": 110764, "loaded_pss_kib": 112031, "peak_rss_kib": 131696, "collections": 6, "clean_stop": true}
+{"config": "d3", "cache_dir": false, "scenario": "memory", "round": 1, "idle_pss_kib": 73189, "collected_pss_kib": 86334, "loaded_pss_kib": 89262, "peak_rss_kib": 107540, "collections": 6, "clean_stop": true}
+{"config": "d11a", "cache_dir": true, "scenario": "memory", "round": 1, "idle_pss_kib": 27676, "collected_pss_kib": 29573, "loaded_pss_kib": 30626, "peak_rss_kib": 52440, "collections": 6, "clean_stop": true}
+{"config": "d3", "cache_dir": false, "scenario": "memory", "round": 2, "idle_pss_kib": 72669, "collected_pss_kib": 84430, "loaded_pss_kib": 87126, "peak_rss_kib": 106280, "collections": 6, "clean_stop": true}
+{"config": "d11a", "cache_dir": true, "scenario": "memory", "round": 2, "idle_pss_kib": 21765, "collected_pss_kib": 29845, "loaded_pss_kib": 30877, "peak_rss_kib": 52680, "collections": 5, "clean_stop": true}
+{"config": "d11a", "cache_dir": false, "scenario": "memory", "round": 2, "idle_pss_kib": 111116, "collected_pss_kib": 110577, "loaded_pss_kib": 111521, "peak_rss_kib": 131132, "collections": 6, "clean_stop": true}
+{"config": "d3", "cache_dir": true, "scenario": "memory", "round": 2, "idle_pss_kib": 29746, "collected_pss_kib": 30167, "loaded_pss_kib": 31183, "peak_rss_kib": 52880, "collections": 6, "clean_stop": true}
