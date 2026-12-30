@@ -5,10 +5,10 @@
 //! changed are written.  The sections of a service are read into memory only while they are
 //! collected.  The programs made from them are kept in another table and read at every query.
 //!
-//! All the data can be collected again, so a database which cannot be read is removed.
+//! All the data can be collected again, so a database which is broken or of another version is
+//! removed, and what could not be saved is collected again.
 
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -45,9 +45,9 @@ CREATE TABLE segments (
 CREATE TABLE meta (key TEXT PRIMARY KEY) STRICT;
 ";
 
-// Added in the version 2.  `seq` is the order of the programs of a service.  `api` is the JSON
-// which the web API returns, so that it doesn't have to be made for each request.  It depends on
-// the code, so it has to be remade when the conversion is changed.
+// `seq` is the order of the programs of a service.  `api` is the JSON which the web API returns,
+// so that it doesn't have to be made for each request.  It depends on the code, so it has to be
+// remade when the conversion is changed.
 const PROGRAMS_SCHEMA: &str = "
 CREATE TABLE programs (
     program_id INTEGER PRIMARY KEY,
@@ -64,14 +64,6 @@ pub(super) struct SegmentKey {
     pub service_id: ServiceId,
     pub unit: usize,
     pub segment: usize,
-}
-
-/// What has not been saved yet.
-#[derive(Default)]
-pub(super) struct Changes {
-    pub segments: HashSet<SegmentKey>,
-    /// Services whose rows are removed before the segments are written.
-    pub removed: HashSet<ServiceId>,
 }
 
 #[derive(Clone)]
@@ -94,28 +86,30 @@ impl Store {
         Ok(Store { db, bulk })
     }
 
-    /// Whether `schedules.json` has been imported, or there was nothing to import.
-    pub async fn is_imported(&self) -> Result<bool> {
-        self.db
-            .read(|tx| {
-                let row = tx
-                    .query_row(
-                        "SELECT key FROM meta WHERE key = 'imported'",
-                        [],
-                        |_| Ok(()),
-                    )
-                    .optional()?;
-                Ok(row.is_some())
-            })
-            .await
+    /// Used while `cache_dir` is not specified or the file cannot be used.
+    pub fn open_in_memory(config: &SqliteConfig) -> Result<Self> {
+        let db = Database::open_in_memory(config, migrate)?;
+        let bulk = db.clone();
+        Ok(Store { db, bulk })
     }
 
-    pub async fn service_ids(&self) -> Result<Vec<ServiceId>> {
+    /// Removes the rows of the services which are not in `service_ids`.
+    pub async fn retain_services(&self, service_ids: Vec<ServiceId>) -> Result<()> {
         self.db
-            .read(|tx| {
-                tx.prepare("SELECT DISTINCT service_id FROM segments")?
-                    .query_map([], |row| Ok(ServiceId::from(row.get::<_, i64>(0)? as u64)))?
-                    .collect()
+            .write(move |tx| {
+                let ids = service_ids
+                    .iter()
+                    .map(|id| id.value() as i64)
+                    .collect::<Vec<_>>();
+                let ids = serde_json::to_string(&ids).map_err(to_sql_error)?;
+                for table in ["segments", "programs"] {
+                    let sql = format!(
+                        "DELETE FROM {table} WHERE service_id NOT IN \
+                         (SELECT value FROM json_each(?1))"
+                    );
+                    tx.execute(&sql, [&ids])?;
+                }
+                Ok(())
             })
             .await
     }
@@ -135,34 +129,24 @@ impl Store {
         self.db.read(move |tx| read_programs(tx, service_id)).await
     }
 
-    /// The programs of the services in the order of `service_ids`, read in one transaction.  The
-    /// programs in `unsaved` are returned instead of those in the database.
+    /// The programs of the services in the order of `service_ids`, read in one transaction.
     pub async fn programs_of_services(
         &self,
         service_ids: Vec<ServiceId>,
-        unsaved: HashMap<ServiceId, Arc<IndexMap<Eid, EpgProgram>>>,
     ) -> Result<Vec<Arc<IndexMap<Eid, EpgProgram>>>> {
         self.bulk
             .read(move |tx| {
                 service_ids
                     .iter()
-                    .map(|service_id| match unsaved.get(service_id) {
-                        Some(programs) => Ok(programs.clone()),
-                        None => read_programs(tx, *service_id).map(Arc::new),
-                    })
+                    .map(|service_id| read_programs(tx, *service_id).map(Arc::new))
                     .collect()
             })
             .await
     }
 
     /// The JSON array of the programs of the services in the order of `service_ids`, which is made
-    /// without parsing the programs.  The programs in `unsaved` are used instead of those in the
-    /// database.
-    pub async fn programs_json(
-        &self,
-        service_ids: Vec<ServiceId>,
-        unsaved: HashMap<ServiceId, Arc<IndexMap<Eid, EpgProgram>>>,
-    ) -> Result<Vec<u8>> {
+    /// without parsing the programs.
+    pub async fn programs_json(&self, service_ids: Vec<ServiceId>) -> Result<Vec<u8>> {
         let db = if service_ids.len() > 1 {
             &self.bulk
         } else {
@@ -173,12 +157,6 @@ impl Store {
             let mut stmt =
                 tx.prepare_cached("SELECT api FROM programs WHERE service_id = ?1 ORDER BY seq")?;
             for service_id in service_ids.iter() {
-                if let Some(programs) = unsaved.get(service_id) {
-                    for program in programs.values() {
-                        json.push(&program_json(program).map_err(to_sql_error)?);
-                    }
-                    continue;
-                }
                 let mut rows = stmt.query([service_id.value() as i64])?;
                 while let Some(row) = rows.next()? {
                     json.push(row.get_ref(0)?.as_str()?.as_bytes());
@@ -271,30 +249,18 @@ impl Store {
             .await
     }
 
-    /// Writes the changed segments of `schedules` and the programs of the services in
-    /// `write_programs_of` in one transaction, and marks the database as imported.  Segments of
-    /// the services which are not in `schedules` are ignored.
+    /// Writes the changed segments of a schedule, and its programs if `programs` is set, in one
+    /// transaction.
     pub async fn save(
         &self,
-        schedules: HashMap<ServiceId, Arc<EpgSchedule>>,
+        schedule: Arc<EpgSchedule>,
         segments: Vec<SegmentKey>,
-        removed: Vec<ServiceId>,
-        write_programs_of: HashSet<ServiceId>,
+        programs: bool,
     ) -> Result<()> {
         self.db
             .write(move |tx| {
-                let mut delete = tx.prepare_cached("DELETE FROM segments WHERE service_id = ?1")?;
-                let mut delete_programs =
-                    tx.prepare_cached("DELETE FROM programs WHERE service_id = ?1")?;
-                for service_id in removed.iter() {
-                    delete.execute([service_id.value() as i64])?;
-                    delete_programs.execute([service_id.value() as i64])?;
-                }
-                for schedule in schedules
-                    .values()
-                    .filter(|schedule| write_programs_of.contains(&schedule.service_id))
-                {
-                    write_programs(tx, schedule)?;
+                if programs {
+                    write_programs(tx, &schedule)?;
                 }
                 let mut upsert = tx.prepare_cached(
                     "INSERT INTO segments (service_id, unit, segment, data) \
@@ -302,9 +268,6 @@ impl Store {
                      ON CONFLICT DO UPDATE SET data = excluded.data",
                 )?;
                 for key in segments.iter() {
-                    let Some(schedule) = schedules.get(&key.service_id) else {
-                        continue;
-                    };
                     // Serialized one by one, so that only one of them is in memory.
                     let data =
                         serde_json::to_string(&schedule.units[key.unit].segments[key.segment])
@@ -318,8 +281,6 @@ impl Store {
                         data,
                     ])?;
                 }
-                tx.prepare_cached("INSERT OR IGNORE INTO meta (key) VALUES ('imported')")?
-                    .execute([])?;
                 Ok(())
             })
             .await
@@ -430,15 +391,35 @@ fn migrate(conn: &mut Connection) -> Result<()> {
             tx.execute_batch(SCHEMA)?;
             tx.execute_batch(PROGRAMS_SCHEMA)?;
         }
-        1 => tx.execute_batch(PROGRAMS_SCHEMA)?,
-        // The programs are made again from the sections.
-        2 => {
-            tx.execute_batch("DROP TABLE programs")?;
-            tx.execute_batch(PROGRAMS_SCHEMA)?;
-        }
         _ => return Err(Error::UnsupportedSchema(version)),
     }
     tx.pragma_update(None, "user_version", VERSION)?;
     tx.commit()?;
     Ok(())
+}
+
+#[cfg(test)]
+impl Store {
+    /// Puts programs without sections, for the stubs.
+    pub async fn insert_programs(&self, programs: IndexMap<Eid, EpgProgram>) -> Result<()> {
+        self.db
+            .write(move |tx| {
+                for (seq, program) in programs.values().enumerate() {
+                    let api = program_json(program).map_err(to_sql_error)?;
+                    tx.execute(
+                        "INSERT OR REPLACE INTO programs \
+                         (program_id, service_id, seq, data, api) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![
+                            program.id.value() as i64,
+                            ServiceId::from(program.id).value() as i64,
+                            seq as i64,
+                            serde_json::to_string(program).map_err(to_sql_error)?,
+                            String::from_utf8(api).expect("JSON is UTF-8"),
+                        ],
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+    }
 }

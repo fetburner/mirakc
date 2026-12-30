@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rusqlite::Connection;
+use rusqlite::OptionalExtension;
 use rusqlite::Transaction;
 use rusqlite::TransactionBehavior;
 
@@ -60,7 +61,8 @@ impl Pragmas {
             journal_mode: conn.pragma_query_value(None, "journal_mode", |row| row.get(0))?,
             synchronous: get("synchronous")?,
             cache_size: get("cache_size")?,
-            mmap_size: get("mmap_size")?,
+            // A database in memory returns no row.
+            mmap_size: get("mmap_size").optional()?.unwrap_or(0),
         })
     }
 }
@@ -73,8 +75,8 @@ pub struct Database {
 
 struct Inner {
     // Fields are dropped in this order.  The writer is closed last, so that it can checkpoint.
-    reader: Worker,
-    writer: Worker,
+    reader: Arc<Worker>,
+    writer: Arc<Worker>,
     writer_pragmas: Pragmas,
     reader_pragmas: Pragmas,
 }
@@ -120,10 +122,31 @@ impl Database {
 
         Ok(Database {
             inner: Arc::new(Inner {
-                reader: Worker::spawn("sqlite-reader", reader)?,
-                writer: Worker::spawn("sqlite-writer", writer)?,
+                reader: Arc::new(Worker::spawn("sqlite-reader", reader)?),
+                writer: Arc::new(Worker::spawn("sqlite-writer", writer)?),
                 writer_pragmas,
                 reader_pragmas,
+            }),
+        })
+    }
+
+    /// Creates a database in memory, which has only one connection.
+    pub(crate) fn open_in_memory(
+        config: &SqliteConfig,
+        migrate: fn(&mut Connection) -> Result<()>,
+    ) -> Result<Self> {
+        let cache_kib = (config.cache_size / 1024).max(1) as i64;
+        let mut conn = Connection::open_in_memory()?;
+        set_connection_pragmas(&conn, config, cache_kib)?;
+        migrate(&mut conn)?;
+        let pragmas = Pragmas::query(&conn)?;
+        let worker = Arc::new(Worker::spawn("sqlite-memory", conn)?);
+        Ok(Database {
+            inner: Arc::new(Inner {
+                reader: worker.clone(),
+                writer: worker,
+                writer_pragmas: pragmas.clone(),
+                reader_pragmas: pragmas,
             }),
         })
     }

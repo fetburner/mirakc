@@ -30,7 +30,6 @@ where
     T: Call<StartStreaming>,
     T: TriggerFactory<StopStreaming>,
     E: Clone + Send + Sync + 'static,
-    E: Emit<SaveSchedules>,
     E: Emit<UpdateClocks>,
     E: Emit<UpdateServices>,
     F: Clone + Send + Sync + 'static,
@@ -161,9 +160,8 @@ where
         let now = Instant::now();
         self.updating_schedules = true;
         let eit_feeder = self.eit_feeder.clone();
-        match eit_feeder.call(FeedEitSections).await {
-            Ok(_) => self.epg.emit(SaveSchedules).await,
-            Err(err) => tracing::error!(%err, job = "update-schedules"),
+        if let Err(err) = eit_feeder.call(FeedEitSections).await {
+            tracing::error!(%err, job = "update-schedules");
         }
         self.updating_schedules = false;
         let elapsed = now.elapsed();
@@ -201,7 +199,6 @@ where
     T: Call<StartStreaming>,
     T: TriggerFactory<StopStreaming>,
     E: Clone + Send + Sync + 'static,
-    E: Emit<SaveSchedules>,
     E: Emit<UpdateClocks>,
     E: Emit<UpdateServices>,
     F: Clone + Send + Sync + 'static,
@@ -257,7 +254,6 @@ where
     T: Call<StartStreaming>,
     T: TriggerFactory<StopStreaming>,
     E: Clone + Send + Sync + 'static,
-    E: Emit<SaveSchedules>,
     E: Emit<UpdateClocks>,
     E: Emit<UpdateServices>,
     F: Clone + Send + Sync + 'static,
@@ -281,7 +277,6 @@ where
     T: Call<StartStreaming>,
     T: TriggerFactory<StopStreaming>,
     E: Clone + Send + Sync + 'static,
-    E: Emit<SaveSchedules>,
     E: Emit<UpdateClocks> + 'static,
     E: Emit<UpdateServices>,
     F: Clone + Send + Sync + 'static,
@@ -305,7 +300,6 @@ where
     T: Call<StartStreaming>,
     T: TriggerFactory<StopStreaming>,
     E: Clone + Send + Sync + 'static,
-    E: Emit<SaveSchedules>,
     E: Emit<UpdateClocks>,
     E: Emit<UpdateServices>,
     F: Clone + Send + Sync + 'static,
@@ -329,7 +323,6 @@ where
     T: Call<StartStreaming>,
     T: TriggerFactory<StopStreaming>,
     E: Clone + Send + Sync + 'static,
-    E: Emit<SaveSchedules>,
     E: Emit<UpdateClocks>,
     E: Emit<UpdateServices>,
     F: Clone + Send + Sync + 'static,
@@ -353,7 +346,6 @@ where
     T: Call<StartStreaming>,
     T: TriggerFactory<StopStreaming>,
     E: Clone + Send + Sync + 'static,
-    E: Emit<SaveSchedules>,
     E: Emit<UpdateClocks>,
     E: Emit<UpdateServices>,
     F: Clone + Send + Sync + 'static,
@@ -377,7 +369,6 @@ where
     T: Call<StartStreaming>,
     T: TriggerFactory<StopStreaming>,
     E: Clone + Send + Sync + 'static,
-    E: Emit<SaveSchedules>,
     E: Emit<UpdateClocks>,
     E: Emit<UpdateServices>,
     F: Clone + Send + Sync + 'static,

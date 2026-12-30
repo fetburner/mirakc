@@ -137,7 +137,7 @@ impl Call<QueryProgramsReader> for EpgStub {
         _msg: QueryProgramsReader,
     ) -> actlet::Result<<QueryProgramsReader as Message>::Reply> {
         // The same programs as `QueryPrograms` returns.
-        let mut programs = std::collections::HashMap::new();
+        let mut programs = vec![];
         for service_id in self.call(QueryServices).await?.keys() {
             if let Ok(service_programs) = self
                 .call(QueryPrograms {
@@ -145,17 +145,13 @@ impl Call<QueryProgramsReader> for EpgStub {
                 })
                 .await?
             {
-                programs.insert(*service_id, service_programs);
+                programs.push((*service_programs).clone());
             }
         }
         // The same program as `QueryProgram` returns for `/programs/1`.
         let program_id = ProgramId::from(1u64);
-        let (service_id, eid) = program_id.into();
-        programs.insert(
-            service_id,
-            Arc::new(indexmap! { eid => EpgProgram::new(program_id) }),
-        );
-        Ok(ProgramsReader::in_memory(programs))
+        programs.push(indexmap! { program_id.eid() => EpgProgram::new(program_id) });
+        Ok(ProgramsReader::with_programs(programs).await)
     }
 }
 
