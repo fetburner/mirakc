@@ -1,0 +1,23 @@
+{"scenario": "stale", "records": 1000, "listed": 989, "removed_still_on_disk": true}
+{"scenario": "export", "records": 1000, "exported": 989, "in_database": 989, "same_as_original": 939, "differing_fields": ["content_sha256"], "has_removed": false, "seconds": 0.29}
+{"scenario": "downgrade", "records": 1000, "b": 989, "main": 989, "different": 0, "only_main": 0, "fields": []}
+{"scenario": "killed", "records": 1000, "after_s": 0.05, "code": -9, "directory": false, "partial": 1}
+{"scenario": "rerun", "records": 1000, "after_s": 0.05, "exported": 989}
+{"scenario": "killed", "records": 1000, "after_s": 0.2, "code": -9, "directory": false, "partial": 1}
+{"scenario": "rerun", "records": 1000, "after_s": 0.2, "exported": 989}
+{"scenario": "killed", "records": 1000, "after_s": 0.5, "code": 0, "directory": true, "partial": 0}
+{"scenario": "search", "records": 1000, "method": "files", "found": 120, "median_ms": 23.0}
+{"scenario": "search", "records": 1000, "method": "sql", "found": 120, "median_ms": 10.7}
+{"scenario": "search", "records": 1000, "method": "api", "found": 120, "median_ms": 18.4}
+{"scenario": "stale", "records": 10000, "listed": 9899, "removed_still_on_disk": true}
+{"scenario": "export", "records": 10000, "exported": 9899, "in_database": 9899, "same_as_original": 9799, "differing_fields": ["content_sha256"], "has_removed": false, "seconds": 3.18}
+{"scenario": "downgrade", "records": 10000, "b": 9899, "main": 9899, "different": 0, "only_main": 0, "fields": []}
+{"scenario": "killed", "records": 10000, "after_s": 0.05, "code": -9, "directory": false, "partial": 1}
+{"scenario": "rerun", "records": 10000, "after_s": 0.05, "exported": 9899}
+{"scenario": "killed", "records": 10000, "after_s": 0.2, "code": -9, "directory": false, "partial": 1}
+{"scenario": "rerun", "records": 10000, "after_s": 0.2, "exported": 9899}
+{"scenario": "killed", "records": 10000, "after_s": 0.5, "code": -9, "directory": false, "partial": 1}
+{"scenario": "rerun", "records": 10000, "after_s": 0.5, "exported": 9899}
+{"scenario": "search", "records": 10000, "method": "files", "found": 1225, "median_ms": 634.1}
+{"scenario": "search", "records": 10000, "method": "sql", "found": 1225, "median_ms": 162.8}
+{"scenario": "search", "records": 10000, "method": "api", "found": 1225, "median_ms": 208.3}
