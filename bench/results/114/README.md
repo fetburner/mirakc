@@ -138,4 +138,5 @@ $ sh bench/results/114/store.sh <dir> > store.jsonl
 ```
 
 x86_64 のコンテナ（4 core）、SQLite は同梱版。build の option は変えていない。
+`recording/` の binary の欄の commit は build の cache に残った古い値で、中身は上に書いた版である。
 
