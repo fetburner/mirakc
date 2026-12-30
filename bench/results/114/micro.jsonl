@@ -1,0 +1,36 @@
+{"db": "epg", "prepare_ns": 2214, "cached_ns": 106, "memused": 1888, "sql": "SELECT api FROM programs WHERE service_id = ?1 ORDER BY seq"}
+{"db": "epg", "prepare_ns": 1232, "cached_ns": 107, "memused": 1864, "sql": "SELECT api FROM programs WHERE program_id = ?1"}
+{"db": "epg", "prepare_ns": 1254, "cached_ns": 111, "memused": 1864, "sql": "SELECT data FROM programs WHERE program_id = ?1"}
+{"db": "epg", "prepare_ns": 2288, "cached_ns": 105, "memused": 2768, "sql": "SELECT unit, segment, data FROM segments WHERE service_id = ?1"}
+{"db": "epg", "prepare_ns": 1281, "cached_ns": 103, "memused": 1432, "sql": "DELETE FROM segments WHERE service_id = ?1"}
+{"db": "epg", "prepare_ns": 1313, "cached_ns": 103, "memused": 1432, "sql": "DELETE FROM programs WHERE service_id = ?1"}
+{"db": "epg", "prepare_ns": 2332, "cached_ns": 123, "memused": 3120, "sql": "INSERT INTO segments (service_id, unit, segment, data) VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO UPDATE SET data = excluded.data"}
+{"db": "epg", "prepare_ns": 841, "cached_ns": 114, "memused": 1392, "sql": "INSERT OR IGNORE INTO meta (key) VALUES ('imported')"}
+{"db": "epg", "prepare_ns": 2239, "cached_ns": 109, "memused": 1888, "sql": "SELECT data FROM programs WHERE service_id = ?1 ORDER BY seq"}
+{"db": "epg", "prepare_ns": 2307, "cached_ns": 108, "memused": 2776, "sql": "SELECT program_id, seq, data FROM programs WHERE service_id = ?1"}
+{"db": "epg", "prepare_ns": 3240, "cached_ns": 127, "memused": 4320, "sql": "INSERT INTO programs (program_id, service_id, seq, data, api) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT DO UPDATE SET seq = excluded.seq, data = excluded.data, api = excluded.api"}
+{"db": "epg", "prepare_ns": 811, "cached_ns": 109, "memused": 1424, "sql": "DELETE FROM programs WHERE program_id = ?1"}
+{"db": "epg", "statements": 12, "memused_total": 26168}
+{"db": "recording", "prepare_ns": 2074, "cached_ns": 105, "memused": 2248, "sql": "SELECT id, data FROM records ORDER BY id"}
+{"db": "recording", "prepare_ns": 1431, "cached_ns": 105, "memused": 1864, "sql": "SELECT data FROM records WHERE id = ?1"}
+{"db": "recording", "prepare_ns": 2441, "cached_ns": 109, "memused": 2408, "sql": "SELECT data FROM records WHERE program_id = ?1 ORDER BY start_time DESC LIMIT 1"}
+{"db": "recording", "prepare_ns": 1872, "cached_ns": 105, "memused": 1832, "sql": "SELECT data FROM records WHERE status = 'recording'"}
+{"db": "recording", "prepare_ns": 2525, "cached_ns": 109, "memused": 3920, "sql": "UPDATE records SET status = ?2, data = ?3 WHERE id = ?1"}
+{"db": "recording", "prepare_ns": 1087, "cached_ns": 111, "memused": 1984, "sql": "DELETE FROM records WHERE id = ?1"}
+{"db": "recording", "prepare_ns": 5834, "cached_ns": 158, "memused": 8016, "sql": "INSERT INTO records (id, program_id, status, start_time, data) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (id) DO UPDATE SET program_id = excluded.program_id, status = excluded.status, start_time = excluded.start_time, data = excluded.data WHERE data IS NOT excluded.data"}
+{"db": "recording", "prepare_ns": 6572, "cached_ns": 154, "memused": 8520, "sql": "INSERT INTO schedules (program_id, state, start_at, priority, data) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (program_id) DO UPDATE SET state = excluded.state, start_at = excluded.start_at, priority = excluded.priority, data = excluded.data WHERE data IS NOT excluded.data"}
+{"db": "recording", "prepare_ns": 1328, "cached_ns": 106, "memused": 2240, "sql": "DELETE FROM schedules WHERE program_id = ?1"}
+{"db": "recording", "prepare_ns": 1776, "cached_ns": 113, "memused": 2920, "sql": "INSERT INTO history (program_id, state, start_at, data) VALUES (?1, ?2, ?3, ?4)"}
+{"db": "recording", "prepare_ns": 1320, "cached_ns": 106, "memused": 1880, "sql": "DELETE FROM history WHERE start_at <= ?1"}
+{"db": "recording", "prepare_ns": 330, "cached_ns": 106, "memused": 1344, "sql": "DELETE FROM history"}
+{"db": "recording", "statements": 12, "memused_total": 39176}
+{"db": "timeshift", "prepare_ns": 3778, "cached_ns": 112, "memused": 4688, "sql": "SELECT id, start_ts, start_pos, end_ts, end_pos, program FROM records WHERE recorder = ?1 ORDER BY id"}
+{"db": "timeshift", "prepare_ns": 7249, "cached_ns": 142, "memused": 5296, "sql": "SELECT (SELECT count(*) FROM records WHERE recorder = ?1),\n                (SELECT start_ts FROM records WHERE recorder = ?1 ORDER BY id LIMIT 1),\n                (SELECT start_ts FROM records WHERE recorder = ?1 ORDER BY id DESC LIMIT 1)"}
+{"db": "timeshift", "prepare_ns": 1273, "cached_ns": 109, "memused": 2168, "sql": "INSERT OR REPLACE INTO meta (recorder, key, value) VALUES (?1, ?2, ?3)"}
+{"db": "timeshift", "prepare_ns": 2478, "cached_ns": 95, "memused": 1640, "sql": "DELETE FROM points WHERE recorder = ?1 AND (ts < ?2 OR ts > ?3)"}
+{"db": "timeshift", "prepare_ns": 1030, "cached_ns": 116, "memused": 2064, "sql": "INSERT OR IGNORE INTO points (recorder, ts, pos) VALUES (?1, ?2, ?3)"}
+{"db": "timeshift", "prepare_ns": 4536, "cached_ns": 128, "memused": 3632, "sql": "DELETE FROM records WHERE recorder = ?1 AND id < ifnull(\n                             (SELECT id FROM records WHERE recorder = ?1 AND end_ts > ?2\n                              ORDER BY id LIMIT 1), 4294967296)"}
+{"db": "timeshift", "prepare_ns": 4413, "cached_ns": 136, "memused": 3992, "sql": "UPDATE records SET start_ts = ?2, start_pos = ?3\n                         WHERE recorder = ?1 AND start_ts < ?2\n                           AND id = (SELECT id FROM records WHERE recorder = ?1\n                                     ORDER BY id LIMIT 1)"}
+{"db": "timeshift", "prepare_ns": 4800, "cached_ns": 175, "memused": 4664, "sql": "INSERT INTO records\n                             (recorder, id, start_ts, start_pos, end_ts, end_pos, program)\n                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)\n                         ON CONFLICT (recorder, id) DO UPDATE SET\n                             start_ts = excluded.start_ts, start_pos = excluded.start_pos,\n                             end_ts = excluded.end_ts, end_pos = excluded.end_pos,\n                             program = excluded.program"}
+{"db": "timeshift", "prepare_ns": 3326, "cached_ns": 121, "memused": 4688, "sql": "SELECT id, start_ts, start_pos, end_ts, end_pos, program FROM records WHERE recorder = ?1 AND id = ?2"}
+{"db": "timeshift", "statements": 9, "memused_total": 32832}

@@ -1,0 +1,110 @@
+diff --git a/mirakc-core/src/sqlite.rs b/mirakc-core/src/sqlite.rs
+index b14baeb1..fcb46f31 100644
+--- a/mirakc-core/src/sqlite.rs
++++ b/mirakc-core/src/sqlite.rs
+@@ -575,3 +575,105 @@ mod tests {
+         (started_rx, release_tx, write)
+     }
+ }
++
++// Measures the preparation of each cached statement for #114.  Added only while it's measured.
++#[cfg(test)]
++mod micro114 {
++    use std::time::Instant;
++
++    use rusqlite::StatementStatus;
++
++    use super::*;
++
++    const SQLS: &[(&str, &[&str])] = &[
++    ("epg", &[
++        r#"SELECT api FROM programs WHERE service_id = ?1 ORDER BY seq"#,
++        r#"SELECT api FROM programs WHERE program_id = ?1"#,
++        r#"SELECT data FROM programs WHERE program_id = ?1"#,
++        r#"SELECT unit, segment, data FROM segments WHERE service_id = ?1"#,
++        r#"DELETE FROM segments WHERE service_id = ?1"#,
++        r#"DELETE FROM programs WHERE service_id = ?1"#,
++        r#"INSERT INTO segments (service_id, unit, segment, data) VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO UPDATE SET data = excluded.data"#,
++        r#"INSERT OR IGNORE INTO meta (key) VALUES ('imported')"#,
++        r#"SELECT data FROM programs WHERE service_id = ?1 ORDER BY seq"#,
++        r#"SELECT program_id, seq, data FROM programs WHERE service_id = ?1"#,
++        r#"INSERT INTO programs (program_id, service_id, seq, data, api) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT DO UPDATE SET seq = excluded.seq, data = excluded.data, api = excluded.api"#,
++        r#"DELETE FROM programs WHERE program_id = ?1"#,
++    ]),
++    ("recording", &[
++        r#"SELECT id, data FROM records ORDER BY id"#,
++        r#"SELECT data FROM records WHERE id = ?1"#,
++        r#"SELECT data FROM records WHERE program_id = ?1 ORDER BY start_time DESC LIMIT 1"#,
++        r#"SELECT data FROM records WHERE status = 'recording'"#,
++        r#"UPDATE records SET status = ?2, data = ?3 WHERE id = ?1"#,
++        r#"DELETE FROM records WHERE id = ?1"#,
++        r#"INSERT INTO records (id, program_id, status, start_time, data) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (id) DO UPDATE SET program_id = excluded.program_id, status = excluded.status, start_time = excluded.start_time, data = excluded.data WHERE data IS NOT excluded.data"#,
++        r#"INSERT INTO schedules (program_id, state, start_at, priority, data) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (program_id) DO UPDATE SET state = excluded.state, start_at = excluded.start_at, priority = excluded.priority, data = excluded.data WHERE data IS NOT excluded.data"#,
++        r#"DELETE FROM schedules WHERE program_id = ?1"#,
++        r#"INSERT INTO history (program_id, state, start_at, data) VALUES (?1, ?2, ?3, ?4)"#,
++        r#"DELETE FROM history WHERE start_at <= ?1"#,
++        r#"DELETE FROM history"#,
++    ]),
++    ("timeshift", &[
++        r#"SELECT id, start_ts, start_pos, end_ts, end_pos, program FROM records WHERE recorder = ?1 ORDER BY id"#,
++        r#"SELECT (SELECT count(*) FROM records WHERE recorder = ?1),
++                (SELECT start_ts FROM records WHERE recorder = ?1 ORDER BY id LIMIT 1),
++                (SELECT start_ts FROM records WHERE recorder = ?1 ORDER BY id DESC LIMIT 1)"#,
++        r#"INSERT OR REPLACE INTO meta (recorder, key, value) VALUES (?1, ?2, ?3)"#,
++        r#"DELETE FROM points WHERE recorder = ?1 AND (ts < ?2 OR ts > ?3)"#,
++        r#"INSERT OR IGNORE INTO points (recorder, ts, pos) VALUES (?1, ?2, ?3)"#,
++        r#"DELETE FROM records WHERE recorder = ?1 AND id < ifnull(
++                             (SELECT id FROM records WHERE recorder = ?1 AND end_ts > ?2
++                              ORDER BY id LIMIT 1), 4294967296)"#,
++        r#"UPDATE records SET start_ts = ?2, start_pos = ?3
++                         WHERE recorder = ?1 AND start_ts < ?2
++                           AND id = (SELECT id FROM records WHERE recorder = ?1
++                                     ORDER BY id LIMIT 1)"#,
++        r#"INSERT INTO records
++                             (recorder, id, start_ts, start_pos, end_ts, end_pos, program)
++                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
++                         ON CONFLICT (recorder, id) DO UPDATE SET
++                             start_ts = excluded.start_ts, start_pos = excluded.start_pos,
++                             end_ts = excluded.end_ts, end_pos = excluded.end_pos,
++                             program = excluded.program"#,
++        r#"SELECT id, start_ts, start_pos, end_ts, end_pos, program FROM records WHERE recorder = ?1 AND id = ?2"#,
++    ]),
++    ];
++
++    #[test]
++    #[ignore]
++    fn micro_statements() {
++        const N: u32 = 20_000;
++        for (name, sqls) in SQLS {
++            let var = format!("{}_DB", name.to_uppercase());
++            let conn = Connection::open(std::env::var(var).unwrap()).unwrap();
++            conn.set_prepared_statement_cache_capacity(64);
++            let mut memory = 0;
++            for sql in *sqls {
++                let started = Instant::now();
++                for _ in 0..N {
++                    conn.prepare(sql).unwrap();
++                }
++                let prepare = started.elapsed().as_nanos() / N as u128;
++                let started = Instant::now();
++                for _ in 0..N {
++                    conn.prepare_cached(sql).unwrap();
++                }
++                let cached = started.elapsed().as_nanos() / N as u128;
++                let used = conn
++                    .prepare_cached(sql)
++                    .unwrap()
++                    .get_status(StatementStatus::MemUsed);
++                memory += used;
++                println!(
++                    "{{\"db\": \"{name}\", \"prepare_ns\": {prepare}, \"cached_ns\": {cached}, \
++                     \"memused\": {used}, \"sql\": {sql:?}}}"
++                );
++            }
++            println!(
++                "{{\"db\": \"{name}\", \"statements\": {}, \"memused_total\": {memory}}}",
++                sqls.len()
++            );
++        }
++    }
++}
