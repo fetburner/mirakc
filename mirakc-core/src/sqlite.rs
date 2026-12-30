@@ -651,6 +651,31 @@ mod tests {
         }
     }
 
+    // A write which is waiting for another one, and whose caller gives up.
+    #[test(tokio::test)]
+    async fn test_arch_waiting_write() {
+        for (arch, expected) in [(Arch::Split, 2), (Arch::Single, 2), (Arch::Blocking, 1)] {
+            let temp_dir = TempDir::new().unwrap();
+            let path = temp_dir.path().join("test.db");
+            let config = SqliteConfig::default();
+            let db = Database::open_arch(&path, &config, schema::migrate, arch).unwrap();
+            let (started, release, write) = blocked_write(&db);
+            started.await.unwrap();
+            let waiting = tokio::spawn({
+                let db = db.clone();
+                async move { db.write(|tx| insert_record(tx, "waiting")).await }
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            waiting.abort();
+            assert!(waiting.await.unwrap_err().is_cancelled());
+            release.send(()).unwrap();
+            write.await.unwrap().unwrap();
+            db.close().await;
+            let conn = Connection::open(&path).unwrap();
+            assert_eq!(count_records(&conn).unwrap(), expected, "{arch:?}");
+        }
+    }
+
     fn open(path: &Path, journal_mode: SqliteJournalMode) -> Database {
         let config = SqliteConfig {
             journal_mode,
