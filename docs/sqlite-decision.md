@@ -15,6 +15,11 @@
 録画側の本実装は EPG と独立に進める。EPG は、番組の差分管理（#92）と services・clocks（#93）の
 PoC も採用の候補にする（[追加の検証](#追加の検証)）。
 
+upstream の返答（[Discussion #3317](https://github.com/orgs/mirakc/discussions/3317#discussioncomment-20893203)）
+を受けて、契約の見直しを含む構成を追加で調べた（[第二段階の PoC](#第二段階の-poc)）。上の表は
+今の契約を保つ場合の案として変えない。EPG を先に upstream に出す場合の範囲は
+[最初の PR（案）](#epg-を先に出す場合の最初の-pr案)にまとめる。
+
 理由:
 
 1. 録画の整合性、障害時の契約、API の互換性は、試した範囲で満たした。256 MiB では A' より
@@ -242,12 +247,12 @@ SQLite の更新は Dependabot の cargo の更新で追従できる。
 | #89 予約キューを SQL に（B2） | コードは減らず約 60 行増える | 採用しない |
 | #15 録画一覧の応答 | 10,000 件で増えるメモリが 53 → 36 MiB | 本実装に入れる |
 | #90 型付きの列と制約 | 使われていない索引がある（PoC なし） | 索引は入れない。検索や制約に役立つ列だけ型付きにする余地は残す |
-| #91 EIT のキー | 利点を見込みにくい（PoC なし） | 見送る（未検証） |
+| #91 EIT のキー | 日付で持つ PoC。本体の行は -1.2%、認知的複雑度は -2.9%（[#123](https://github.com/fetburner/mirakc/pull/123)） | 採用しない |
 | #92 差分の管理を SQL に（PoC） | 条件付きの UPSERT と `NOT IN` で `write_programs` の認知的複雑度 9 → 3、保存の時間は同程度、初回の保存だけ一時的なメモリが約 115 KiB 増える（[#112](https://github.com/fetburner/mirakc/pull/112)） | 採用の候補 |
 | #93 services と clocks を DB に（PoC） | 正本は 3 → 1、API の応答と起動時間は同じ。単純化は小さい（[#111](https://github.com/fetburner/mirakc/pull/111)） | 採用の候補 |
-| #94 `tokio-rusqlite` | 上限のある queue と終了待ちがない | 置き換えない |
+| #94 DB の接続と worker | 単純な 4 構成は応答かメモリが基準に届かない。`tokio-rusqlite` は上限のある queue がない（[#121](https://github.com/fetburner/mirakc/pull/121)） | 今の作りを残す |
 
-#90、#91、#94 はコードを読んだ見立てで、各 issue は終わっていない。詳しくは
+#90 はコードを読んだ見立てで、issue は終わっていない。詳しくは
 [`bench/results/`](../bench/results/) の各 README にある（#92、#93、T1 の分は、それぞれの PR で
 加える）。
 
@@ -258,6 +263,68 @@ SQLite の更新は Dependabot の cargo の更新で追従できる。
 - #93 は、EPG の DB が壊れるとサービスと時計も失う。移行した環境で古い JSON を取り込み直さない
   ように、移行の後の JSON の扱いを決める。電源断で直前の更新が戻りうる `synchronous` の既定
   （`NORMAL`）でよいかも決める。
+
+## 第二段階の PoC
+
+比べる元は `trial-sqlite` の 2ff8da63 に、statement cache（#114、[#115](https://github.com/fetburner/mirakc/pull/115)）
+を足したものである（T3 と B5 は、それぞれの元の PoC）。計測は手元の x86_64 の仮想マシンだけで、
+ARM64 では測っていない。数値と条件は、各 PR の `bench/results/` にある。
+
+### 今の契約を保つ構成
+
+| 構成 | 結果 | 案 |
+|---|---|---|
+| D9 接続と worker（#94） | 全件の取得と同時の 1 件の取得の p99 が 1.7 → 28〜35 ms、負荷の後の PSS が 51 → 72〜91 MiB（[#121](https://github.com/fetburner/mirakc/pull/121)） | 今の作り |
+| D10 EIT のキー（#91） | 本体の行は -1.2%（[#123](https://github.com/fetburner/mirakc/pull/123)） | 採用しない |
+| D12 `api` の列をなくす（#120） | DB は -37%、全件とサービス別の取得の CPU は約 2 倍（[#124](https://github.com/fetburner/mirakc/pull/124)） | 採用しない |
+| D12 値を保存する生成列（#120） | 時間の範囲と題名の検索が 2 倍以上速く、DB は +1.4%（[#124](https://github.com/fetburner/mirakc/pull/124)） | 外部の検索を公開する場合の候補 |
+| D13 外のプロセスからの参照（#119） | 条件の検索は HTTP より速い。読み手が多いと収集が遅くなり、DELETE の journal では保存が失敗する（[#125](https://github.com/fetburner/mirakc/pull/125)） | DB の表は公開しない。必要な利用者は backup API で写しを作る |
+
+### 契約を変える構成
+
+どれも upstream との合意が要る。同じ契約の変更を JSON の構成でした場合の効果は測っていないので、
+単純になる分のうち SQLite に固有の量は分からない。
+
+| 構成 | 変わる契約 | 結果 | 案 |
+|---|---|---|---|
+| D11 DB を正とする EPG（#117） | 保存に失敗した収集は捨てる。`schedules.json` を取り込まない | `cache_dir` があれば性能とメモリは同等で、認知的複雑度 -27%、分岐 -18%、行 -8%。ないと待機中の PSS が 91 → 147 MiB（[#122](https://github.com/fetburner/mirakc/pull/122)） | `cache_dir` を必須にできるなら候補 |
+| B4 DB を正とする予約（#89） | DB の障害の間、録れない予約が出る | PoC なし。消せる再試行の仕組みは 128 行以下（[#126](https://github.com/fetburner/mirakc/pull/126)） | 打ち切る |
+| B5 保存できた履歴だけを出す（#87） | 保存に失敗している間、履歴が出ない | 本体は -12 行、複雑さは同じ（[#126](https://github.com/fetburner/mirakc/pull/126)） | 採用しない |
+| B6 record の JSON を正本にしない（#118） | ファイルを直接読む利用者は、書き出しが要る | 外部のスクリプトで書き出した JSON を今の main が読み、API の応答は一致した。10,000 件で 3.2 秒（[#127](https://github.com/fetburner/mirakc/pull/127)） | SQLite にする場合は書き出しを用意する |
+| T3 保存できた番組だけを出す（#84） | 新しい番組は、次の保存まで出ない | 認知的複雑度 134 → 136（[#128](https://github.com/fetburner/mirakc/pull/128)） | 採用しない |
+
+契約を変えて実装が明確に減ったのは D11 だけだった。B4、B5、T3 では、録画を続けて内容を守るための
+状態が残るので、契約を緩めても大きくは減らない。
+
+B6 では、B が取り込んだ JSON を消さないことも分かった。record を削除してもファイルが残るので、
+直接読む利用者と、main に戻す場合に、古い内容が見える。
+
+## EPG を先に出す場合の最初の PR（案）
+
+**範囲:** EPG を SQLite にする（構成 D3、`cache_dir` に DB を置く）。録画とタイムシフトの保存は
+変えない。
+
+- 含める: 同梱の SQLite と専用の thread、スキーマの版の管理、`schedules.json` の取り込み、保存した
+  API の JSON の版の管理、予約した番組だけの読み出し、statement cache（#114）、page cache の合計の
+  予算。mmap は使わない。
+- 含めない: #92 と #93（別の PR）、生成列、外のプロセスへの公開、接続の作りの変更（D9）、日付の
+  キー（D10）。
+- 別の選択: `cache_dir` を必須にできるなら、D3 の代わりに D11 を出す。実装は小さいが、上の契約が
+  変わる。先に Discussion で決める。
+
+**出す前に直す問題:**
+
+| 問題 | 内容 |
+|---|---|
+| [#105](https://github.com/fetburner/mirakc/issues/105) | 読み出しの失敗を番組の消滅として扱い、予約を消す |
+| [#106](https://github.com/fetburner/mirakc/issues/106) | 更新の通知の後の読み出し失敗で、予約の更新を失う |
+| 部分的な収集（D11 の計測で確認。issue は未起票） | 保存した section がない状態（DB を作り直した後など）で収集が途中で止まると、予約 95 件のうち 55 件が番組なしで失敗になった。D3 でも D11 でも起きる |
+| [#93](https://github.com/fetburner/mirakc/issues/93) | `services.json`、`clocks.json`、EPG の DB が食い違いうる。最初の PR で DB にまとめるか、食い違いの扱いを決める |
+
+**出す前に確かめること:** ARM64 の実機と barrier が有効な filesystem での収集の時間と録画との並走
+（[#33](https://github.com/fetburner/mirakc/issues/33)）、ENOSPC と EIO、日付をまたぐ収集、
+`mirakc migrate` を移行に使うかどうか。知らない版の EPG の DB は、収集し直せるので作り直す。
+録画の資産を SQLite に移すかどうかは、この PR では決めない。
 
 ## 判断を覆しうる未検証の点
 
