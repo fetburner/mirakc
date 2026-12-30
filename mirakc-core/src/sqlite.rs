@@ -107,6 +107,8 @@ impl Database {
         reader.busy_timeout(BUSY_TIMEOUT)?;
         set_connection_pragmas(&reader, config, cache_kib)?;
         reader.pragma_update(None, "query_only", true)?;
+        writer.set_prepared_statement_cache_capacity(statement_cache_capacity());
+        reader.set_prepared_statement_cache_capacity(statement_cache_capacity());
 
         let writer_pragmas = Pragmas::query(&writer)?;
         let reader_pragmas = Pragmas::query(&reader)?;
@@ -208,6 +210,17 @@ fn set_journal_mode(conn: &Connection, mode: SqliteJournalMode) -> Result<()> {
     } else {
         Err(Error::JournalMode(actual))
     }
+}
+
+/// The number of compiled statements which a connection keeps.
+const STATEMENT_CACHE_CAPACITY: usize = 16;
+
+// The environment variable is only for measuring the capacities (#114).
+fn statement_cache_capacity() -> usize {
+    std::env::var("MIRAKC_SQLITE_STMT_CACHE")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(STATEMENT_CACHE_CAPACITY)
 }
 
 fn set_connection_pragmas(
