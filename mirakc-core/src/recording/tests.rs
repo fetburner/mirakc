@@ -504,7 +504,7 @@ async fn test_only_changed_rows_are_written() {
 }
 
 #[test(tokio::test)]
-async fn test_history_is_listed_while_it_cannot_be_saved() {
+async fn test_history_is_not_listed_until_it_is_saved() {
     let now = Jst::now();
 
     let temp_dir = TempDir::new().unwrap();
@@ -520,9 +520,8 @@ async fn test_history_is_listed_while_it_cannot_be_saved() {
     ));
     break_database(&config);
     assert!(manager.save().await.is_err());
-    assert_eq!(manager.query_history(now).await.unwrap().len(), 1);
-
     repair_database(&config);
+    assert!(manager.query_history(now).await.unwrap().is_empty());
     manager.save().await.unwrap();
     assert_eq!(manager.query_history(now).await.unwrap().len(), 1);
 }
@@ -1848,6 +1847,7 @@ async fn test_maintain_schedules() {
             .await;
         manager.emit_pending_events().await;
         assert!(changed);
+        manager.save().await.unwrap();
         if state == RecordingScheduleState::Waiting {
             assert_eq!(manager.schedules.len(), 0);
             assert_eq!(manager.query_history(Jst::now()).await.unwrap().len(), 1);
@@ -1863,6 +1863,8 @@ async fn test_maintain_schedules() {
             });
             assert_eq!(manager.query_history(Jst::now()).await.unwrap().len(), 0);
         }
+        manager.history.clear();
+        manager.save().await.unwrap();
     }
 
     // RecordingFailureReason::ScheduleExpired
@@ -1895,11 +1897,14 @@ async fn test_maintain_schedules() {
         manager.emit_pending_events().await;
         assert!(changed);
         assert_eq!(manager.schedules.len(), 0);
+        manager.save().await.unwrap();
         assert_eq!(manager.query_history(Jst::now()).await.unwrap().len(), 1);
         assert_matches!(manager.query_history(Jst::now()).await.unwrap().first(), Some(schedule) => {
             assert_matches!(schedule.state, RecordingScheduleState::Failed);
             assert_matches!(schedule.failure_reason, Some(RecordingFailureReason::ScheduleExpired));
         });
+        manager.history.clear();
+        manager.save().await.unwrap();
     }
 }
 
@@ -1923,9 +1928,8 @@ async fn test_history_expiry() {
     };
     let count = |config: &Config| dump_database(config).len();
 
-    // Listed before and after it's saved, until it expires.
+    // Listed after it's saved, until it expires.
     manager.history.push(schedule(now));
-    assert_eq!(manager.query_history(now).await.unwrap().len(), 1);
     manager.save().await.unwrap();
     assert_eq!(manager.query_history(now).await.unwrap().len(), 1);
     assert!(
@@ -2513,6 +2517,7 @@ async fn test_handle_recording_stopped() {
     manager.recorders.insert((0, 1, 1).into(), recorder);
 
     let changed = manager.handle_recording_stopped((0, 1, 1).into()).await;
+    manager.save().await.unwrap();
     manager.emit_pending_events().await;
     assert!(changed);
     assert!(!manager.recorders.contains_key(&(0, 1, 1).into()));
@@ -2608,6 +2613,7 @@ async fn test_handle_recording_stopped_pipeline_error() {
     manager.recorders.insert((0, 1, 1).into(), recorder);
 
     let changed = manager.handle_recording_stopped((0, 1, 1).into()).await;
+    manager.save().await.unwrap();
     manager.emit_pending_events().await;
     assert!(changed);
     assert!(!manager.recorders.contains_key(&(0, 1, 1).into()));

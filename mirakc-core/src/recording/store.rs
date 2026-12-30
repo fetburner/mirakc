@@ -127,20 +127,6 @@ impl History {
         let change = self.changes.pop();
         debug_assert!(matches!(change, Some(HistoryChange::Clear)));
     }
-
-    /// Applies the changes which have not been saved to the entries read from the database.
-    pub fn apply(&self, entries: &mut Vec<RecordingSchedule>, until: DateTime<Jst>) {
-        for change in self.changes.iter() {
-            match change {
-                HistoryChange::Add(schedule) => {
-                    if schedule.program.start_at.unwrap() > until {
-                        entries.push(schedule.as_ref().clone());
-                    }
-                }
-                HistoryChange::Clear => entries.clear(),
-            }
-        }
-    }
 }
 
 /// Entries of programs which started at this time or before are expired.

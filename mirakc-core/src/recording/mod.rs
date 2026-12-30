@@ -1193,12 +1193,12 @@ where
 impl<T, E, O> RecordingManager<T, E, O> {
     async fn query_history(&mut self, now: DateTime<Jst>) -> Result<Vec<RecordingSchedule>, Error> {
         let until = history_expiry(now);
-        let mut entries = self
+        // Only the committed entries.  A change which has not been saved isn't shown.
+        let entries = self
             .store
             .history(&self.config, until)
             .await
             .map_err(std::io::Error::other)?;
-        self.history.apply(&mut entries, until);
         Ok(entries)
     }
 }
