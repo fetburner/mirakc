@@ -217,7 +217,7 @@ impl<T> TimeshiftRecorder<T> {
             .map(|record| (record.id, record))
             .collect();
         self.points = loaded.points;
-        let len = store.len(&self.records);
+        let len = store.len();
         self.store = Some(store);
         Ok(len)
     }
@@ -326,46 +326,47 @@ impl<T> TimeshiftRecorder<T> {
 
     fn num_records(&self) -> usize {
         match self.store {
-            Some(ref store) => store.len(&self.records),
+            Some(ref store) => store.len(),
             None => self.records.len(),
         }
     }
 
     fn start_time(&self) -> Option<DateTime<Jst>> {
-        let stored = self.store.as_ref().and_then(|store| store.first_start());
-        stored.or_else(|| {
-            self.records
+        match self.store {
+            Some(ref store) => store.first_start(),
+            None => self
+                .records
                 .first()
-                .map(|(_, record)| record.start.timestamp)
-        })
+                .map(|(_, record)| record.start.timestamp),
+        }
     }
 
     fn end_time(&self) -> Option<DateTime<Jst>> {
-        let stored = self.store.as_ref().and_then(|store| store.last_start());
-        self.records
-            .last()
-            .map(|(_, record)| record.start.timestamp)
-            .or(stored)
+        match self.store {
+            Some(ref store) => store.last_start(),
+            None => self
+                .records
+                .last()
+                .map(|(_, record)| record.start.timestamp),
+        }
     }
 
     async fn all_records(&self) -> Result<Vec<TimeshiftRecordModel>, Error> {
-        let mut records = match self.store {
+        // Only the saved records, if they are saved in a database.
+        let records = match self.store {
             Some(ref store) => store.records().await?,
-            None => IndexMap::new(),
+            None => self.records.clone(),
         };
-        records.extend(self.records.iter().map(|(id, r)| (*id, r.clone())));
         Ok(records
             .values()
             .map(|r| r.get_model(self.config()))
             .collect())
     }
 
-    // The one in memory is newer than the one in the database.
     async fn find_record(&self, id: TimeshiftRecordId) -> Result<Option<TimeshiftRecord>, Error> {
-        match (self.records.get(&id), &self.store) {
-            (Some(record), _) => Ok(Some(record.clone())),
-            (None, Some(store)) => store.record(id).await,
-            (None, None) => Ok(None),
+        match self.store {
+            Some(ref store) => store.record(id).await,
+            None => Ok(self.records.get(&id).cloned()),
         }
     }
 
@@ -1305,6 +1306,8 @@ mod tests {
                         };
                         json.handle_chunk(point.clone()).await;
                         db.handle_chunk(point).await;
+                        // Only the saved records are listed, so they are compared after a chunk.
+                        assert_same(&json, &db).await;
                     }
                     for recorder in [&mut json, &mut db] {
                         let event = EitEvent {
@@ -1326,7 +1329,6 @@ mod tests {
                                 .await;
                         }
                     }
-                    assert_same(&json, &db).await;
                     if k < *length {
                         step += 1;
                     }

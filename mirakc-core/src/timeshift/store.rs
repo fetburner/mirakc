@@ -2,7 +2,6 @@
 //! `*.sqlite3`.  Only the records which have not been saved and the last one stay in memory.
 //! Recorders which have the same data file share one database, as each one costs about 0.4 MiB.
 
-use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::path::Path;
 use std::path::PathBuf;
@@ -51,8 +50,6 @@ pub(super) struct TimeshiftStore {
     count: usize,
     first_start: Option<DateTime<Jst>>,
     last_start: Option<DateTime<Jst>>,
-    /// The records in memory which are in the database too.
-    saved: HashSet<TimeshiftRecordId>,
     saved_service: Option<String>,
     /// The first point, if records have expired since the last saving.
     purge: Option<TimeshiftPoint>,
@@ -197,7 +194,6 @@ impl TimeshiftStore {
             count,
             first_start: first_start.map(time),
             last_start: last_start.map(time),
-            saved: loaded.last_record.iter().map(|record| record.id).collect(),
             saved_point: loaded.points.back().map(|p| p.timestamp.timestamp_millis()),
             saved_service: None,
             purge: None,
@@ -313,12 +309,11 @@ impl TimeshiftStore {
         if buffer.len() > 1 {
             buffer.drain(0..buffer.len() - 1);
         }
-        self.saved = buffer.keys().copied().collect();
         Ok(())
     }
 
-    pub fn len(&self, buffer: &IndexMap<TimeshiftRecordId, TimeshiftRecord>) -> usize {
-        self.count + buffer.keys().filter(|id| !self.saved.contains(id)).count()
+    pub fn len(&self) -> usize {
+        self.count
     }
 
     pub fn first_start(&self) -> Option<DateTime<Jst>> {
