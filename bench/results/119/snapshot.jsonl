@@ -1,0 +1,33 @@
+{"scenario": "snapshot", "phase": "unchanged", "method": "backup_all", "round": 0, "ms": 106, "cpu_ms": 63, "bytes": 86446080, "programs": 17045, "wal": 0}
+{"scenario": "snapshot", "phase": "unchanged", "method": "backup_all", "round": 1, "ms": 114, "cpu_ms": 77, "bytes": 86446080, "programs": 17045, "wal": 0}
+{"scenario": "snapshot", "phase": "unchanged", "method": "backup_all", "round": 2, "ms": 125, "cpu_ms": 78, "bytes": 86446080, "programs": 17045, "wal": 0}
+{"scenario": "snapshot", "phase": "unchanged", "method": "backup_all", "round": 3, "ms": 112, "cpu_ms": 74, "bytes": 86474752, "programs": 17045, "wal": 4227152}
+{"scenario": "snapshot", "phase": "unchanged", "method": "backup_all", "round": 4, "ms": 120, "cpu_ms": 71, "bytes": 86474752, "programs": 17045, "wal": 4227152}
+{"scenario": "snapshot", "phase": "unchanged", "method": "backup_steps", "round": 0, "ms": 119, "cpu_ms": 77, "bytes": 86474752, "programs": 17045, "wal": 4227152}
+{"scenario": "snapshot", "phase": "unchanged", "method": "backup_steps", "round": 1, "ms": 110, "cpu_ms": 63, "bytes": 86474752, "programs": 17045, "wal": 4227152}
+{"scenario": "snapshot", "phase": "unchanged", "method": "backup_steps", "round": 2, "ms": 102, "cpu_ms": 65, "bytes": 86474752, "programs": 17045, "wal": 4227152}
+{"scenario": "snapshot", "phase": "unchanged", "method": "backup_steps", "round": 3, "ms": 110, "cpu_ms": 64, "bytes": 86474752, "programs": 17045, "wal": 4227152}
+{"scenario": "snapshot", "phase": "unchanged", "method": "backup_steps", "round": 4, "ms": 99, "cpu_ms": 61, "bytes": 86474752, "programs": 17045, "wal": 4227152}
+{"scenario": "snapshot", "phase": "unchanged", "method": "vacuum_into", "round": 0, "ms": 120, "cpu_ms": 73, "bytes": 86319104, "programs": 17045, "wal": 4227152}
+{"scenario": "snapshot", "phase": "unchanged", "method": "vacuum_into", "round": 1, "ms": 110, "cpu_ms": 72, "bytes": 86319104, "programs": 17045, "wal": 4227152}
+{"scenario": "snapshot", "phase": "unchanged", "method": "vacuum_into", "round": 2, "ms": 116, "cpu_ms": 72, "bytes": 86319104, "programs": 17045, "wal": 4227152}
+{"scenario": "snapshot", "phase": "unchanged", "method": "vacuum_into", "round": 3, "ms": 115, "cpu_ms": 72, "bytes": 86319104, "programs": 17045, "wal": 4227152}
+{"scenario": "snapshot", "phase": "unchanged", "method": "vacuum_into", "round": 4, "ms": 144, "cpu_ms": 93, "bytes": 86319104, "programs": 17045, "wal": 4227152}
+{"scenario": "snapshot_server", "phase": "unchanged", "collect_ms": [377.8, 255.2, 240.6, 217.7, 237.4], "errors": 0}
+{"scenario": "snapshot", "phase": "changing", "method": "backup_all", "round": 0, "ms": 104, "cpu_ms": 64, "bytes": 86474752, "programs": 17045, "wal": 4227152}
+{"scenario": "snapshot", "phase": "changing", "method": "backup_all", "round": 1, "ms": 124, "cpu_ms": 76, "bytes": 86474752, "programs": 17045, "wal": 4227152}
+{"scenario": "snapshot", "phase": "changing", "method": "backup_all", "round": 2, "ms": 96, "cpu_ms": 59, "bytes": 86474752, "programs": 17045, "wal": 4227152}
+{"scenario": "snapshot", "phase": "changing", "method": "backup_all", "round": 3, "ms": 113, "cpu_ms": 68, "bytes": 86474752, "programs": 17045, "wal": 4227152}
+{"scenario": "snapshot", "phase": "changing", "method": "backup_all", "round": 4, "ms": 114, "cpu_ms": 69, "bytes": 86499328, "programs": 17045, "wal": 4227152}
+{"scenario": "snapshot", "phase": "changing", "method": "backup_steps", "round": 0, "ms": 97, "cpu_ms": 63, "bytes": 86528000, "programs": 17045, "wal": 4227152}
+{"scenario": "snapshot", "phase": "changing", "method": "backup_steps", "round": 1, "ms": 117, "cpu_ms": 67, "bytes": 86528000, "programs": 17045, "wal": 4227152}
+{"scenario": "snapshot", "phase": "changing", "method": "backup_steps", "round": 2, "ms": 100, "cpu_ms": 66, "bytes": 86532096, "programs": 17045, "wal": 4272472}
+{"scenario": "snapshot", "phase": "changing", "method": "backup_steps", "round": 3, "ms": 113, "cpu_ms": 63, "bytes": 86532096, "programs": 17045, "wal": 4272472}
+{"scenario": "snapshot", "phase": "changing", "method": "backup_steps", "round": 4, "ms": 105, "cpu_ms": 71, "bytes": 86532096, "programs": 17045, "wal": 4272472}
+{"scenario": "snapshot", "phase": "changing", "method": "vacuum_into", "round": 0, "ms": 139, "cpu_ms": 95, "bytes": 86351872, "programs": 17045, "wal": 4288952}
+{"scenario": "snapshot", "phase": "changing", "method": "vacuum_into", "round": 1, "ms": 114, "cpu_ms": 76, "bytes": 86351872, "programs": 17045, "wal": 4288952}
+{"scenario": "snapshot", "phase": "changing", "method": "vacuum_into", "round": 2, "ms": 119, "cpu_ms": 82, "bytes": 86351872, "programs": 17045, "wal": 4288952}
+{"scenario": "snapshot", "phase": "changing", "method": "vacuum_into", "round": 3, "ms": 129, "cpu_ms": 78, "bytes": 86319104, "programs": 17045, "wal": 4288952}
+{"scenario": "snapshot", "phase": "changing", "method": "vacuum_into", "round": 4, "ms": 154, "cpu_ms": 81, "bytes": 86319104, "programs": 17045, "wal": 4288952}
+{"scenario": "snapshot_server", "phase": "changing", "collect_ms": [221.5, 398.1, 344.2, 362.6, 329.9], "errors": 0}
+{"scenario": "environment", "sqlite": "3.45.1"}

@@ -1,0 +1,40 @@
+{"scenario": "latency", "query": "by_id", "method": "http", "round": 0, "found": 1, "median_ms": 0.174, "client_cpu_ms": 0.106, "server_cpu_ms": 0.107}
+{"scenario": "latency", "query": "by_id", "method": "sql", "round": 0, "found": 1, "median_ms": 0.006, "client_cpu_ms": 0.008, "server_cpu_ms": 0.0}
+{"scenario": "latency", "query": "by_id", "method": "http", "round": 1, "found": 1, "median_ms": 0.17, "client_cpu_ms": 0.101, "server_cpu_ms": 0.102}
+{"scenario": "latency", "query": "by_id", "method": "sql", "round": 1, "found": 1, "median_ms": 0.005, "client_cpu_ms": 0.005, "server_cpu_ms": 0.0}
+{"scenario": "latency", "query": "by_id", "method": "http", "round": 2, "found": 1, "median_ms": 0.164, "client_cpu_ms": 0.1, "server_cpu_ms": 0.097}
+{"scenario": "latency", "query": "by_id", "method": "sql", "round": 2, "found": 1, "median_ms": 0.004, "client_cpu_ms": 0.005, "server_cpu_ms": 0.0}
+{"scenario": "latency", "query": "by_service", "method": "http", "round": 0, "found": 1, "median_ms": 0.767, "client_cpu_ms": 0.245, "server_cpu_ms": 0.59}
+{"scenario": "latency", "query": "by_service", "method": "sql", "round": 0, "found": 1, "median_ms": 0.537, "client_cpu_ms": 0.551, "server_cpu_ms": 0.0}
+{"scenario": "latency", "query": "by_service", "method": "http", "round": 1, "found": 1, "median_ms": 0.741, "client_cpu_ms": 0.247, "server_cpu_ms": 0.572}
+{"scenario": "latency", "query": "by_service", "method": "sql", "round": 1, "found": 1, "median_ms": 0.533, "client_cpu_ms": 0.543, "server_cpu_ms": 0.0}
+{"scenario": "latency", "query": "by_service", "method": "http", "round": 2, "found": 1, "median_ms": 0.768, "client_cpu_ms": 0.245, "server_cpu_ms": 0.585}
+{"scenario": "latency", "query": "by_service", "method": "sql", "round": 2, "found": 1, "median_ms": 0.532, "client_cpu_ms": 0.549, "server_cpu_ms": 0.0}
+{"scenario": "latency", "query": "all", "method": "http", "round": 0, "found": 1, "median_ms": 36.643, "client_cpu_ms": 9.072, "server_cpu_ms": 32.859}
+{"scenario": "latency", "query": "all", "method": "sql", "round": 0, "found": 1, "median_ms": 39.185, "client_cpu_ms": 39.353, "server_cpu_ms": 0.0}
+{"scenario": "latency", "query": "all", "method": "http", "round": 1, "found": 1, "median_ms": 35.359, "client_cpu_ms": 8.452, "server_cpu_ms": 30.954}
+{"scenario": "latency", "query": "all", "method": "sql", "round": 1, "found": 1, "median_ms": 39.345, "client_cpu_ms": 39.504, "server_cpu_ms": 0.0}
+{"scenario": "latency", "query": "all", "method": "http", "round": 2, "found": 1, "median_ms": 36.108, "client_cpu_ms": 8.944, "server_cpu_ms": 31.815}
+{"scenario": "latency", "query": "all", "method": "sql", "round": 2, "found": 1, "median_ms": 38.944, "client_cpu_ms": 39.381, "server_cpu_ms": 0.0}
+{"scenario": "latency", "query": "range_6h", "method": "http", "round": 0, "found": 462, "median_ms": 152.188, "client_cpu_ms": 126.666, "server_cpu_ms": 31.931}
+{"scenario": "latency", "query": "range_6h", "method": "sql", "round": 0, "found": 462, "median_ms": 39.247, "client_cpu_ms": 39.329, "server_cpu_ms": 0.0}
+{"scenario": "latency", "query": "range_6h", "method": "http", "round": 1, "found": 462, "median_ms": 154.454, "client_cpu_ms": 126.694, "server_cpu_ms": 31.936}
+{"scenario": "latency", "query": "range_6h", "method": "sql", "round": 1, "found": 462, "median_ms": 39.309, "client_cpu_ms": 39.875, "server_cpu_ms": 0.0}
+{"scenario": "latency", "query": "range_6h", "method": "http", "round": 2, "found": 462, "median_ms": 152.413, "client_cpu_ms": 126.841, "server_cpu_ms": 31.627}
+{"scenario": "latency", "query": "range_6h", "method": "sql", "round": 2, "found": 462, "median_ms": 39.47, "client_cpu_ms": 39.612, "server_cpu_ms": 0.0}
+{"scenario": "latency", "query": "title", "method": "http", "round": 0, "found": 2104, "median_ms": 157.0, "client_cpu_ms": 128.519, "server_cpu_ms": 32.465}
+{"scenario": "latency", "query": "title", "method": "sql", "round": 0, "found": 2104, "median_ms": 53.442, "client_cpu_ms": 53.834, "server_cpu_ms": 0.0}
+{"scenario": "latency", "query": "title", "method": "http", "round": 1, "found": 2104, "median_ms": 155.142, "client_cpu_ms": 127.437, "server_cpu_ms": 32.137}
+{"scenario": "latency", "query": "title", "method": "sql", "round": 1, "found": 2104, "median_ms": 54.037, "client_cpu_ms": 53.967, "server_cpu_ms": 0.0}
+{"scenario": "latency", "query": "title", "method": "http", "round": 2, "found": 2104, "median_ms": 154.11, "client_cpu_ms": 127.209, "server_cpu_ms": 30.875}
+{"scenario": "latency", "query": "title", "method": "sql", "round": 2, "found": 2104, "median_ms": 53.997, "client_cpu_ms": 54.02, "server_cpu_ms": 0.0}
+{"scenario": "view", "config": "table", "plan": ["SEARCH programs USING INTEGER PRIMARY KEY (rowid=?)"]}
+{"scenario": "view", "config": "view", "plan": ["SEARCH programs USING INTEGER PRIMARY KEY (rowid=?)"]}
+{"scenario": "freshness", "only_db": 0, "only_api": 0, "programs": 17045}
+{"scenario": "permission", "server": "running", "uri": "mode=ro", "result": "ok 17045", "files": {"epg.sqlite3": "0o644", "epg.sqlite3-shm": "0o644", "epg.sqlite3-wal": "0o644"}}
+{"scenario": "permission", "server": "running", "uri": "mode=ro&immutable=1", "result": "ok 17045", "files": {"epg.sqlite3": "0o644", "epg.sqlite3-shm": "0o644", "epg.sqlite3-wal": "0o644"}}
+{"scenario": "permission", "server": "stopped", "uri": "mode=ro", "result": "error attempt to write a readonly database", "files": {"epg.sqlite3": "0o644"}}
+{"scenario": "permission", "server": "stopped", "uri": "mode=ro&immutable=1", "result": "ok 17045", "files": {"epg.sqlite3": "0o644"}}
+{"scenario": "migration", "newer": "generated", "before": 17045, "start_s": 0.97, "held_transaction": 17045, "new_transaction": 17045, "user_version": 4, "errors": 0}
+{"scenario": "migration", "newer": "no-api", "before": 17045, "start_s": 0.59, "held_transaction": 17045, "new_transaction": "error: no such column: api", "user_version": 4, "errors": 0}
+{"scenario": "environment", "sqlite": "3.45.1"}
