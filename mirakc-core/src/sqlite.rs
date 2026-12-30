@@ -476,6 +476,53 @@ mod tests {
         }
     }
 
+    #[test(tokio::test)]
+    async fn test_cached_statement_after_schema_change() {
+        let temp_dir = TempDir::new().unwrap();
+        let db = open(&temp_dir.path().join("test.db"), SqliteJournalMode::Wal);
+        let count_columns = |conn: &Transaction<'_>| {
+            let mut stmt = conn.prepare_cached("SELECT * FROM imports")?;
+            let mut rows = stmt.query([])?;
+            let row = rows.next()?.unwrap();
+            let mut columns = 0;
+            while row.get_ref(columns).is_ok() {
+                columns += 1;
+            }
+            Ok(columns)
+        };
+
+        db.write(|tx| tx.execute("INSERT INTO imports (name) VALUES ('a')", []))
+            .await
+            .unwrap();
+        assert_eq!(db.read(move |tx| count_columns(tx)).await.unwrap(), 1);
+        db.write(|tx| tx.execute_batch("ALTER TABLE imports ADD added INTEGER"))
+            .await
+            .unwrap();
+        // The statement is compiled again.
+        assert_eq!(db.read(move |tx| count_columns(tx)).await.unwrap(), 2);
+        db.close().await;
+    }
+
+    #[test(tokio::test)]
+    async fn test_cached_statement_after_error() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("test.db");
+        let db = open(&path, SqliteJournalMode::Wal);
+        let insert = |tx: &Transaction<'_>, name: &str| {
+            tx.prepare_cached("INSERT INTO imports (name) VALUES (?1)")?
+                .execute([name])
+        };
+
+        db.write(move |tx| insert(tx, "a")).await.unwrap();
+        // The primary key is violated.
+        assert!(db.write(move |tx| insert(tx, "a")).await.is_err());
+        assert_eq!(db.write(move |tx| insert(tx, "b")).await.unwrap(), 1);
+        db.close().await;
+
+        // The connections are closed, although they have cached statements.
+        assert!(!temp_dir.path().join("test.db-wal").exists());
+    }
+
     #[test]
     fn test_query_library_info() {
         let (version, compile_options) = query_library_info().unwrap();
