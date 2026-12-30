@@ -1,0 +1,192 @@
+diff --git a/mirakc-core/src/epg/store.rs b/mirakc-core/src/epg/store.rs
+index fd08f61b..a8322f57 100644
+--- a/mirakc-core/src/epg/store.rs
++++ b/mirakc-core/src/epg/store.rs
+@@ -442,3 +442,85 @@ fn migrate(conn: &mut Connection) -> Result<()> {
+     tx.commit()?;
+     Ok(())
+ }
++
++// Measures the saving of the EPG for #114.  It's added only while it's measured.
++#[cfg(test)]
++mod bench114 {
++    use std::time::Instant;
++
++    use super::*;
++
++    fn cpu_us() -> f64 {
++        let mut time = libc::timespec {
++            tv_sec: 0,
++            tv_nsec: 0,
++        };
++        unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut time) };
++        time.tv_sec as f64 * 1e6 + time.tv_nsec as f64 / 1e3
++    }
++
++    type Schedules = Vec<(ServiceId, Arc<EpgSchedule>)>;
++
++    fn collect(source: &Schedules, every: Option<usize>) -> Schedules {
++        source
++            .iter()
++            .map(|(service_id, schedule)| {
++                let mut schedule = schedule.clone();
++                let sched = Arc::make_mut(&mut schedule);
++                sched.collect_programs();
++                if let Some(every) = every {
++                    let programs = Arc::make_mut(&mut sched.programs);
++                    for program in programs.values_mut().step_by(every) {
++                        program.name = Some(format!("{}!", program.name.as_deref().unwrap_or("")));
++                    }
++                }
++                (*service_id, schedule)
++            })
++            .collect()
++    }
++
++    // One transaction for each service, as after each collection.
++    async fn save(store: &Store, schedules: &Schedules) {
++        for (service_id, schedule) in schedules {
++            let map = HashMap::from([(*service_id, schedule.clone())]);
++            let ids = HashSet::from([*service_id]);
++            store.save(map, Vec::new(), Vec::new(), ids).await.unwrap();
++        }
++    }
++
++    #[test_log::test(tokio::test)]
++    #[ignore]
++    async fn bench_epg_save() {
++        let path = std::env::var("SCHEDULES_JSON").unwrap();
++        let reader = std::io::BufReader::new(std::fs::File::open(path).unwrap());
++        let source: Schedules = serde_json::from_reader(reader).unwrap();
++        let config = crate::config::Config::default().epg.sqlite;
++        let temp_dir = tempfile::TempDir::new().unwrap();
++        let original = collect(&source, None);
++        let changed = collect(&source, Some(100));
++        let store = Store::open(&temp_dir.path().join("epg.sqlite3"), &config).unwrap();
++        save(&store, &original).await;
++        for (scenario, rounds) in [("epg_save_noop", 5), ("epg_save_change_1%", 6)] {
++            let (mut cpu, mut wall) = (vec![], vec![]);
++            for round in 0..rounds {
++                // Alternates, so that the same number of programs differs each time.
++                let schedules = if scenario == "epg_save_noop" || round % 2 == 1 {
++                    &original
++                } else {
++                    &changed
++                };
++                let (started, before) = (Instant::now(), cpu_us());
++                save(&store, schedules).await;
++                cpu.push((cpu_us() - before) / schedules.len() as f64);
++                wall.push(started.elapsed().as_secs_f64() * 1e6 / schedules.len() as f64);
++            }
++            cpu.sort_by(f64::total_cmp);
++            wall.sort_by(f64::total_cmp);
++            println!(
++                "{{\"scenario\": \"{scenario}\", \"cpu_us\": {:.1}, \"wall_us\": {:.1}}}",
++                cpu[cpu.len() / 2],
++                wall[wall.len() / 2]
++            );
++        }
++    }
++}
+diff --git a/mirakc-core/src/timeshift/store.rs b/mirakc-core/src/timeshift/store.rs
+index 967c4805..5897a98d 100644
+--- a/mirakc-core/src/timeshift/store.rs
++++ b/mirakc-core/src/timeshift/store.rs
+@@ -407,3 +407,97 @@ pub fn read_database(path: &Path, recorder: &str) -> Result<TimeshiftRecorderDat
+         _ => Err(Error::NoContent),
+     }
+ }
++
++// Measures the saving of the timeshift records for #114.  It's added only while it's measured.
++#[cfg(test)]
++mod bench114 {
++    use std::time::Instant;
++
++    use super::*;
++
++    fn cpu_us() -> f64 {
++        let mut time = libc::timespec {
++            tv_sec: 0,
++            tv_nsec: 0,
++        };
++        unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut time) };
++        time.tv_sec as f64 * 1e6 + time.tv_nsec as f64 / 1e3
++    }
++
++    fn point(chunk: i64) -> TimeshiftPoint {
++        TimeshiftPoint {
++            timestamp: time(1_700_000_000_000 + chunk * 60_000),
++            pos: chunk as u64 * 1000,
++        }
++    }
++
++    #[test_log::test(tokio::test)]
++    #[ignore]
++    async fn bench_timeshift_save() {
++        const CHUNKS: i64 = 1000;
++        let temp_dir = tempfile::TempDir::new().unwrap();
++        let path = std::env::var("TIMESHIFT_DB")
++            .map(PathBuf::from)
++            .unwrap_or_else(|_| temp_dir.path().join("timeshift.sqlite3"));
++        let config = SqliteConfig::default();
++        let service: EpgService = serde_json::from_value(serde_json::json!({
++            "id": 1u64,
++            "type": 1,
++            "name": "service",
++            "channel": {"type": "GR", "channel": "27", "name": "channel", "excluded_services": [],
++                        "services": [], "extra_args": ""},
++        }))
++        .unwrap();
++        let (mut store, _) = TimeshiftStore::open(&path, "bench", &config).unwrap();
++        let mut buffer = IndexMap::new();
++        let mut points = VecDeque::from([point(0)]);
++        let (mut cpu, mut wall, mut reads) = (vec![], vec![], vec![]);
++        // A chunk each time.  A record lasts 30 chunks, and the oldest chunks expire after the
++        // first `CHUNKS`.
++        for chunk in 1..=CHUNKS * 3 {
++            points.push_back(point(chunk));
++            let id = TimeshiftRecordId::from((chunk / 30 + 1) as u32);
++            buffer
++                .entry(id)
++                .and_modify(|record: &mut TimeshiftRecord| record.end = point(chunk))
++                .or_insert_with(|| TimeshiftRecord {
++                    id,
++                    program: crate::epg::EpgProgram::new(crate::models::ProgramId::new(1.into(), 1.into(), (chunk as u16 + 1).into())),
++                    start: point(chunk - 1),
++                    end: point(chunk),
++                    recording: true,
++                });
++            if chunk > CHUNKS {
++                points.pop_front();
++                store.expire(points.front().unwrap().clone());
++            }
++            let (started, before) = (Instant::now(), cpu_us());
++            store
++                .save(&service, 1000, CHUNKS as usize, &mut buffer, &points)
++                .await
++                .unwrap();
++            if chunk > CHUNKS {
++                cpu.push(cpu_us() - before);
++                wall.push(started.elapsed().as_secs_f64() * 1e6);
++                let (started, before) = (Instant::now(), cpu_us());
++                assert!(store.record(id).await.unwrap().is_some());
++                reads.push((cpu_us() - before, started.elapsed().as_secs_f64() * 1e6));
++            }
++        }
++        let median = |values: &mut Vec<f64>| {
++            values.sort_by(f64::total_cmp);
++            values[values.len() / 2]
++        };
++        println!(
++            "{{\"scenario\": \"timeshift_save\", \"cpu_us\": {:.1}, \"wall_us\": {:.1}}}",
++            median(&mut cpu),
++            median(&mut wall)
++        );
++        let (mut cpu, mut wall): (Vec<_>, Vec<_>) = reads.into_iter().unzip();
++        println!(
++            "{{\"scenario\": \"timeshift_record_by_id\", \"cpu_us\": {:.1}, \"wall_us\": {:.1}}}",
++            median(&mut cpu),
++            median(&mut wall)
++        );
++    }
++}
