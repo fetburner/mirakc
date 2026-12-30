@@ -128,7 +128,7 @@ fn records(
     conn: &Connection,
     recorder: &str,
 ) -> rusqlite::Result<IndexMap<TimeshiftRecordId, TimeshiftRecord>> {
-    conn.prepare(&format!(
+    conn.prepare_cached(&format!(
         "SELECT {COLUMNS} FROM records WHERE recorder = ?1 ORDER BY id"
     ))?
     .query_map([recorder], record)?
@@ -150,13 +150,14 @@ fn points(conn: &Connection, recorder: &str) -> rusqlite::Result<VecDeque<Timesh
 type Stats = (usize, Option<i64>, Option<i64>);
 
 fn stats(conn: &Connection, recorder: &str) -> rusqlite::Result<Stats> {
-    conn.query_row(
+    conn.prepare_cached(
         "SELECT (SELECT count(*) FROM records WHERE recorder = ?1),
                 (SELECT start_ts FROM records WHERE recorder = ?1 ORDER BY id LIMIT 1),
                 (SELECT start_ts FROM records WHERE recorder = ?1 ORDER BY id DESC LIMIT 1)",
-        [recorder],
-        |row| Ok((row.get::<_, i64>(0)? as usize, row.get(1)?, row.get(2)?)),
-    )
+    )?
+    .query_row([recorder], |row| {
+        Ok((row.get::<_, i64>(0)? as usize, row.get(1)?, row.get(2)?))
+    })
 }
 
 impl TimeshiftStore {
@@ -247,17 +248,19 @@ impl TimeshiftStore {
             .db
             .write(move |tx| {
                 if let Some(service) = new_service {
-                    let mut stmt = tx.prepare(
+                    let mut stmt = tx.prepare_cached(
                         "INSERT OR REPLACE INTO meta (recorder, key, value) VALUES (?1, ?2, ?3)",
                     )?;
                     stmt.execute(params![recorder, "service", service])?;
                     stmt.execute(params![recorder, "chunk_size", chunk_size.to_string()])?;
                     stmt.execute(params![recorder, "max_chunks", max_chunks.to_string()])?;
                 }
-                tx.prepare("DELETE FROM points WHERE recorder = ?1 AND (ts < ?2 OR ts > ?3)")?
-                    .execute(params![recorder, first, last])?;
+                tx.prepare_cached(
+                    "DELETE FROM points WHERE recorder = ?1 AND (ts < ?2 OR ts > ?3)",
+                )?
+                .execute(params![recorder, first, last])?;
                 {
-                    let mut stmt = tx.prepare(
+                    let mut stmt = tx.prepare_cached(
                         "INSERT OR IGNORE INTO points (recorder, ts, pos) VALUES (?1, ?2, ?3)",
                     )?;
                     for (ts, pos) in points {
@@ -266,14 +269,14 @@ impl TimeshiftStore {
                 }
                 if let Some(ref point) = purge {
                     // The records before the first one which ends after the point.
-                    tx.prepare(
+                    tx.prepare_cached(
                         "DELETE FROM records WHERE recorder = ?1 AND id < ifnull(
                              (SELECT id FROM records WHERE recorder = ?1 AND end_ts > ?2
                               ORDER BY id LIMIT 1), 4294967296)",
                     )?
                     .execute(params![recorder, point.timestamp.timestamp_millis()])?;
                     // Only the first record can have started before the point.
-                    tx.prepare(
+                    tx.prepare_cached(
                         "UPDATE records SET start_ts = ?2, start_pos = ?3
                          WHERE recorder = ?1 AND start_ts < ?2
                            AND id = (SELECT id FROM records WHERE recorder = ?1
@@ -286,7 +289,7 @@ impl TimeshiftStore {
                     ])?;
                 }
                 {
-                    let mut stmt = tx.prepare(
+                    let mut stmt = tx.prepare_cached(
                         "INSERT INTO records
                              (recorder, id, start_ts, start_pos, end_ts, end_pos, program)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -347,11 +350,10 @@ impl TimeshiftStore {
         let record = self
             .db
             .read(move |tx| {
-                tx.query_row(
-                    &format!("SELECT {COLUMNS} FROM records WHERE recorder = ?1 AND id = ?2"),
-                    params![recorder, id],
-                    record,
-                )
+                tx.prepare_cached(&format!(
+                    "SELECT {COLUMNS} FROM records WHERE recorder = ?1 AND id = ?2"
+                ))?
+                .query_row(params![recorder, id], record)
                 .optional()
             })
             .await

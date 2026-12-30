@@ -285,7 +285,7 @@ impl Store {
         let db = self.records_database(config)?;
         let items = db
             .read(move |tx| {
-                let mut stmt = tx.prepare("SELECT id, data FROM records ORDER BY id")?;
+                let mut stmt = tx.prepare_cached("SELECT id, data FROM records ORDER BY id")?;
                 let mut rows = stmt.query([])?;
                 let mut items = vec![];
                 while let Some(row) = rows.next()? {
@@ -307,10 +307,9 @@ impl Store {
         let id = id.value().to_string();
         let data = db
             .read(move |tx| {
-                tx.query_row("SELECT data FROM records WHERE id = ?1", [id], |row| {
-                    row.get(0)
-                })
-                .optional()
+                tx.prepare_cached("SELECT data FROM records WHERE id = ?1")?
+                    .query_row([id], |row| row.get(0))
+                    .optional()
             })
             .await?;
         Ok(data)
@@ -326,12 +325,11 @@ impl Store {
         let program_id = to_key(program_id);
         let data = db
             .read(move |tx| {
-                tx.query_row(
+                tx.prepare_cached(
                     "SELECT data FROM records WHERE program_id = ?1 \
                      ORDER BY start_time DESC LIMIT 1",
-                    [program_id],
-                    |row| row.get(0),
-                )
+                )?
+                .query_row([program_id], |row| row.get(0))
                 .optional()
             })
             .await?;
@@ -342,7 +340,11 @@ impl Store {
     pub async fn recording_records(&mut self, config: &Config) -> Result<Vec<String>, StoreError> {
         let db = self.records_database(config)?;
         let data = db
-            .read(|tx| select(tx, "SELECT data FROM records WHERE status = 'recording'"))
+            .read(|tx| {
+                tx.prepare_cached("SELECT data FROM records WHERE status = 'recording'")?
+                    .query_map([], |row| row.get(0))?
+                    .collect()
+            })
             .await?;
         Ok(data)
     }
@@ -357,10 +359,8 @@ impl Store {
         let row = RecordRow::new(record)?;
         let rows = db
             .write(move |tx| {
-                tx.execute(
-                    "UPDATE records SET status = ?2, data = ?3 WHERE id = ?1",
-                    params![row.id, row.status, row.data],
-                )
+                tx.prepare_cached("UPDATE records SET status = ?2, data = ?3 WHERE id = ?1")?
+                    .execute(params![row.id, row.status, row.data])
             })
             .await?;
         Ok(rows > 0)
@@ -373,8 +373,11 @@ impl Store {
     ) -> Result<(), StoreError> {
         let db = self.records_database(config)?;
         let id = id.value().to_string();
-        db.write(move |tx| tx.execute("DELETE FROM records WHERE id = ?1", [id]))
-            .await?;
+        db.write(move |tx| {
+            tx.prepare_cached("DELETE FROM records WHERE id = ?1")?
+                .execute([id])
+        })
+        .await?;
         Ok(())
     }
 
@@ -516,7 +519,7 @@ impl RecordRow {
 
 fn write_records(tx: &Transaction<'_>, records: &[RecordRow]) -> rusqlite::Result<usize> {
     // A row which has not changed is not written.
-    let mut upsert = tx.prepare(
+    let mut upsert = tx.prepare_cached(
         "INSERT INTO records (id, program_id, status, start_time, data) \
          VALUES (?1, ?2, ?3, ?4, ?5) \
          ON CONFLICT (id) DO UPDATE SET \
@@ -557,7 +560,7 @@ fn write(
     let mut rows = 0;
 
     // A row which has not changed is not written.
-    let mut upsert = tx.prepare(
+    let mut upsert = tx.prepare_cached(
         "INSERT INTO schedules (program_id, state, start_at, priority, data) \
          VALUES (?1, ?2, ?3, ?4, ?5) \
          ON CONFLICT (program_id) DO UPDATE SET \
@@ -575,7 +578,7 @@ fn write(
         ])?;
     }
 
-    let mut delete = tx.prepare("DELETE FROM schedules WHERE program_id = ?1")?;
+    let mut delete = tx.prepare_cached("DELETE FROM schedules WHERE program_id = ?1")?;
     for program_id in deleted {
         rows += delete.execute([program_id])?;
     }
@@ -583,15 +586,15 @@ fn write(
     for op in history {
         rows += match op {
             HistoryOp::Add(row) => tx
-                .prepare(
+                .prepare_cached(
                     "INSERT INTO history (program_id, state, start_at, data) \
                      VALUES (?1, ?2, ?3, ?4)",
                 )?
                 .execute(params![row.program_id, row.state, row.start_at, row.data])?,
             HistoryOp::Expire(until) => tx
-                .prepare("DELETE FROM history WHERE start_at <= ?1")?
+                .prepare_cached("DELETE FROM history WHERE start_at <= ?1")?
                 .execute([until])?,
-            HistoryOp::Clear => tx.execute("DELETE FROM history", [])?,
+            HistoryOp::Clear => tx.prepare_cached("DELETE FROM history")?.execute([])?,
         };
     }
 

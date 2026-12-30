@@ -171,7 +171,7 @@ impl Store {
         db.read(move |tx| {
             let mut json = JsonArray::new();
             let mut stmt =
-                tx.prepare("SELECT api FROM programs WHERE service_id = ?1 ORDER BY seq")?;
+                tx.prepare_cached("SELECT api FROM programs WHERE service_id = ?1 ORDER BY seq")?;
             for service_id in service_ids.iter() {
                 if let Some(programs) = unsaved.get(service_id) {
                     for program in programs.values() {
@@ -192,12 +192,11 @@ impl Store {
     pub async fn program_json(&self, program_id: ProgramId) -> Result<Option<Vec<u8>>> {
         self.db
             .read(move |tx| {
-                tx.query_row(
-                    "SELECT api FROM programs WHERE program_id = ?1",
-                    [program_id.value() as i64],
-                    |row| Ok(row.get_ref(0)?.as_str()?.as_bytes().to_vec()),
-                )
-                .optional()
+                tx.prepare_cached("SELECT api FROM programs WHERE program_id = ?1")?
+                    .query_row([program_id.value() as i64], |row| {
+                        Ok(row.get_ref(0)?.as_str()?.as_bytes().to_vec())
+                    })
+                    .optional()
             })
             .await
     }
@@ -209,7 +208,8 @@ impl Store {
     ) -> Result<HashMap<ProgramId, EpgProgram>> {
         self.db
             .read(move |tx| {
-                let mut stmt = tx.prepare("SELECT data FROM programs WHERE program_id = ?1")?;
+                let mut stmt =
+                    tx.prepare_cached("SELECT data FROM programs WHERE program_id = ?1")?;
                 let mut programs = HashMap::new();
                 for program_id in program_ids.into_iter() {
                     let program = stmt
@@ -229,12 +229,11 @@ impl Store {
     pub async fn program(&self, program_id: ProgramId) -> Result<Option<EpgProgram>> {
         self.db
             .read(move |tx| {
-                tx.query_row(
-                    "SELECT data FROM programs WHERE program_id = ?1",
-                    [program_id.value() as i64],
-                    |row| parse_program(row.get_ref(0)?.as_str()?),
-                )
-                .optional()
+                tx.prepare_cached("SELECT data FROM programs WHERE program_id = ?1")?
+                    .query_row([program_id.value() as i64], |row| {
+                        parse_program(row.get_ref(0)?.as_str()?)
+                    })
+                    .optional()
             })
             .await
     }
@@ -244,8 +243,9 @@ impl Store {
         self.db
             .read(move |tx| {
                 let mut schedule = EpgSchedule::new(service_id);
-                let mut stmt =
-                    tx.prepare("SELECT unit, segment, data FROM segments WHERE service_id = ?1")?;
+                let mut stmt = tx.prepare_cached(
+                    "SELECT unit, segment, data FROM segments WHERE service_id = ?1",
+                )?;
                 let mut rows = stmt.query([service_id.value() as i64])?;
                 while let Some(row) = rows.next()? {
                     let unit: usize = row.get::<_, i64>(0)? as usize;
@@ -283,9 +283,9 @@ impl Store {
     ) -> Result<()> {
         self.db
             .write(move |tx| {
-                let mut delete = tx.prepare("DELETE FROM segments WHERE service_id = ?1")?;
+                let mut delete = tx.prepare_cached("DELETE FROM segments WHERE service_id = ?1")?;
                 let mut delete_programs =
-                    tx.prepare("DELETE FROM programs WHERE service_id = ?1")?;
+                    tx.prepare_cached("DELETE FROM programs WHERE service_id = ?1")?;
                 for service_id in removed.iter() {
                     delete.execute([service_id.value() as i64])?;
                     delete_programs.execute([service_id.value() as i64])?;
@@ -296,7 +296,7 @@ impl Store {
                 {
                     write_programs(tx, schedule)?;
                 }
-                let mut upsert = tx.prepare(
+                let mut upsert = tx.prepare_cached(
                     "INSERT INTO segments (service_id, unit, segment, data) \
                      VALUES (?1, ?2, ?3, ?4) \
                      ON CONFLICT DO UPDATE SET data = excluded.data",
@@ -318,7 +318,8 @@ impl Store {
                         data,
                     ])?;
                 }
-                tx.execute("INSERT OR IGNORE INTO meta (key) VALUES ('imported')", [])?;
+                tx.prepare_cached("INSERT OR IGNORE INTO meta (key) VALUES ('imported')")?
+                    .execute([])?;
                 Ok(())
             })
             .await
@@ -329,7 +330,8 @@ fn read_programs(
     tx: &Transaction<'_>,
     service_id: ServiceId,
 ) -> rusqlite::Result<IndexMap<Eid, EpgProgram>> {
-    let mut stmt = tx.prepare("SELECT data FROM programs WHERE service_id = ?1 ORDER BY seq")?;
+    let mut stmt =
+        tx.prepare_cached("SELECT data FROM programs WHERE service_id = ?1 ORDER BY seq")?;
     let mut rows = stmt.query([service_id.value() as i64])?;
     let mut programs = IndexMap::new();
     while let Some(row) = rows.next()? {
@@ -372,12 +374,12 @@ fn to_sql_error(err: serde_json::Error) -> rusqlite::Error {
 // Only the programs which differ from the saved ones are written.
 fn write_programs(tx: &Transaction<'_>, schedule: &EpgSchedule) -> rusqlite::Result<()> {
     let mut saved: HashMap<i64, (i64, String)> = tx
-        .prepare("SELECT program_id, seq, data FROM programs WHERE service_id = ?1")?
+        .prepare_cached("SELECT program_id, seq, data FROM programs WHERE service_id = ?1")?
         .query_map([schedule.service_id.value() as i64], |row| {
             Ok((row.get(0)?, (row.get(1)?, row.get(2)?)))
         })?
         .collect::<rusqlite::Result<_>>()?;
-    let mut upsert = tx.prepare(
+    let mut upsert = tx.prepare_cached(
         "INSERT INTO programs (program_id, service_id, seq, data, api) \
          VALUES (?1, ?2, ?3, ?4, ?5) \
          ON CONFLICT DO UPDATE SET seq = excluded.seq, data = excluded.data, api = excluded.api",
@@ -406,7 +408,7 @@ fn write_programs(tx: &Transaction<'_>, schedule: &EpgSchedule) -> rusqlite::Res
             api
         ])?;
     }
-    let mut delete = tx.prepare("DELETE FROM programs WHERE program_id = ?1")?;
+    let mut delete = tx.prepare_cached("DELETE FROM programs WHERE program_id = ?1")?;
     for program_id in saved.keys() {
         delete.execute([program_id])?;
     }
