@@ -1,0 +1,21 @@
+services=66 programs=17045
+{"variant": "current", "scenario": "initial", "wall_ms": 329.7, "cpu_ms": 229.9, "max_transaction_ms": 16.75, "rust_peak_kib": 11, "sqlite_peak_kib": 188, "written_kib": 118284}
+{"variant": "upsert", "scenario": "initial", "wall_ms": 347.2, "cpu_ms": 254.0, "max_transaction_ms": 15.86, "rust_peak_kib": 16, "sqlite_peak_kib": 302, "written_kib": 118456}
+{"variant": "replace", "scenario": "initial", "wall_ms": 332.5, "cpu_ms": 233.1, "max_transaction_ms": 17.11, "rust_peak_kib": 11, "sqlite_peak_kib": 185, "written_kib": 118284}
+{"variant": "staging", "scenario": "initial", "wall_ms": 391.3, "cpu_ms": 279.7, "max_transaction_ms": 16.73, "rust_peak_kib": 20, "sqlite_peak_kib": 771, "written_kib": 118097}
+{"variant": "current", "scenario": "noop", "wall_ms": 69.2, "cpu_ms": 65.5, "max_transaction_ms": 1.52, "rust_peak_kib": 373, "sqlite_peak_kib": 2, "written_kib": 1}
+{"variant": "upsert", "scenario": "noop", "wall_ms": 65.1, "cpu_ms": 62.2, "max_transaction_ms": 1.45, "rust_peak_kib": 16, "sqlite_peak_kib": 129, "written_kib": 1}
+{"variant": "replace", "scenario": "noop", "wall_ms": 360.2, "cpu_ms": 268.9, "max_transaction_ms": 15.06, "rust_peak_kib": 11, "sqlite_peak_kib": 32, "written_kib": 131067}
+{"variant": "staging", "scenario": "noop", "wall_ms": 65.9, "cpu_ms": 62.6, "max_transaction_ms": 1.72, "rust_peak_kib": 16, "sqlite_peak_kib": 529, "written_kib": 1}
+{"variant": "current", "scenario": "change-1%", "wall_ms": 67.2, "cpu_ms": 64.3, "max_transaction_ms": 1.44, "rust_peak_kib": 374, "sqlite_peak_kib": 8, "written_kib": 1344}
+{"variant": "upsert", "scenario": "change-1%", "wall_ms": 68.7, "cpu_ms": 66.2, "max_transaction_ms": 1.57, "rust_peak_kib": 16, "sqlite_peak_kib": 131, "written_kib": 1344}
+{"variant": "replace", "scenario": "change-1%", "wall_ms": 380.8, "cpu_ms": 268.5, "max_transaction_ms": 16.28, "rust_peak_kib": 11, "sqlite_peak_kib": 32, "written_kib": 131067}
+{"variant": "staging", "scenario": "change-1%", "wall_ms": 70.7, "cpu_ms": 67.6, "max_transaction_ms": 1.73, "rust_peak_kib": 16, "sqlite_peak_kib": 599, "written_kib": 1344}
+{"variant": "current", "scenario": "reorder", "wall_ms": 381.5, "cpu_ms": 275.3, "max_transaction_ms": 15.76, "rust_peak_kib": 375, "sqlite_peak_kib": 22, "written_kib": 116604}
+{"variant": "upsert", "scenario": "reorder", "wall_ms": 361.5, "cpu_ms": 256.5, "max_transaction_ms": 15.50, "rust_peak_kib": 16, "sqlite_peak_kib": 130, "written_kib": 116638}
+{"variant": "replace", "scenario": "reorder", "wall_ms": 376.3, "cpu_ms": 282.2, "max_transaction_ms": 15.18, "rust_peak_kib": 11, "sqlite_peak_kib": 33, "written_kib": 133165}
+{"variant": "staging", "scenario": "reorder", "wall_ms": 397.8, "cpu_ms": 307.0, "max_transaction_ms": 15.31, "rust_peak_kib": 19, "sqlite_peak_kib": 866, "written_kib": 116523}
+{"variant": "current", "scenario": "change-all", "wall_ms": 405.8, "cpu_ms": 299.4, "max_transaction_ms": 17.07, "rust_peak_kib": 374, "sqlite_peak_kib": 14, "written_kib": 115813}
+{"variant": "upsert", "scenario": "change-all", "wall_ms": 325.1, "cpu_ms": 242.1, "max_transaction_ms": 13.80, "rust_peak_kib": 16, "sqlite_peak_kib": 188, "written_kib": 115781}
+{"variant": "replace", "scenario": "change-all", "wall_ms": 363.7, "cpu_ms": 275.3, "max_transaction_ms": 16.20, "rust_peak_kib": 11, "sqlite_peak_kib": 32, "written_kib": 130933}
+{"variant": "staging", "scenario": "change-all", "wall_ms": 375.9, "cpu_ms": 272.4, "max_transaction_ms": 15.07, "rust_peak_kib": 19, "sqlite_peak_kib": 600, "written_kib": 115817}
