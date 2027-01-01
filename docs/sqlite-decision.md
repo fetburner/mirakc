@@ -7,12 +7,13 @@
 upstream の 2 回目の返答（[Discussion #3317](https://github.com/orgs/mirakc/discussions/3317#discussioncomment-20928728)、
 2026-12-31）を受けて、第一候補と判定基準を改めた。**upstream に最初に出すのは、DB を正本にして
 毎回問い合わせる EPG（構成 D11a、単一の接続）とする。** 採否はまだ決まっていない。D11a と単一の
-接続を合わせた構成は測っておらず、予約が失敗になる問題（[#105](https://github.com/fetburner/mirakc/issues/105)）
-は直していない。
+接続は、先に決めた予算を満たした（[#139](https://github.com/fetburner/mirakc/pull/139)）。予約が失敗に
+なる問題（[#105](https://github.com/fetburner/mirakc/issues/105)）は、試作で直せることを確かめた
+（[#138](https://github.com/fetburner/mirakc/pull/138)）が、本実装には入っていない。
 
 | 対象 | 案 | 状態 |
 |---|---|---|
-| EPG | D11a を最初の PR にする。D3 と main は対照に残す | 条件付きの候補 |
+| EPG | D11a を最初の PR にする。D3 と main は対照に残す | 条件付きの候補。x86_64 でだけ確認 |
 | 録画の予約・履歴・record metadata | 最初の PR に含めない。DB を直接参照する最小の構成で後で評価する | 後続 |
 | タイムシフトの番組情報 | 最初の PR に含めない。T2 / T1 の結果は残す | 後続 |
 | 外のプロセスからの SQL 参照、検索用の列 | 内部の DB と HTTP API で始める | 別の判断 |
@@ -347,31 +348,44 @@ B6 では、B が取り込んだ JSON を消さないことも分かった。rec
 **範囲:** EPG の DB を正本にし、毎回問い合わせる（D11a）。接続は長く使う 1 本と、上限のある queue を
 持つ専用の worker（#94）。statement cache（#114）を使う。録画とタイムシフトの保存は変えない。
 
-- 含める: 同梱の SQLite、スキーマの版の管理、予約した番組だけの読み出し、page cache の合計の予算。
-  mmap は使わない。読み出しの結果を常に持つキャッシュは作らない（収集中の一時的な状態は別）。
+- 含める: 同梱の SQLite、スキーマの版の管理、予約した番組だけの読み出し、page cache の合計の予算、
+  下の 2 つの予約の保護。mmap は使わない。読み出しの結果を常に持つキャッシュは作らない（収集中の
+  一時的な状態は別）。
 - 合意が要る: 保存に失敗した収集は捨てる。`schedules.json` を取り込まない。`cache_dir` の扱い
   （必須にする、ローカルの一時ディレクトリに置く、メモリの DB を明示して選ぶ）。開けない DB を、
-  黙ってメモリの DB に置き換えない。
+  黙ってメモリの DB に置き換えない。判定の予算の値。
 - 比べて決める: 保存した API の JSON を持つか（#120）。services と clocks を DB にまとめるか（#93）。
-- 含めない: 収集の流れの大きな書き換え（#136）、外のプロセスからの参照、検索用の列、日付のキー
-  （D10）、録画とタイムシフトの DB。
+- 含めない: 収集の流れの大きな書き換え、番組の差分の SQL 化（#92。別の PR）、外のプロセスからの
+  参照、検索用の列、日付のキー（D10）、録画とタイムシフトの DB。
 
-**出す前に直す問題:**
+**予約の保護**（[#138](https://github.com/fetburner/mirakc/pull/138) で試作した。`feat/issue-105-keep-unobserved`）:
 
-| 問題 | 内容 |
+| 問題 | 直し方と確認 |
 |---|---|
-| [#105](https://github.com/fetburner/mirakc/issues/105) | 保存した section がない状態（DB を作り直した後など）で収集が途中で止まると、予約 95 件のうち 55 件が番組なしで失敗になった（[#122](https://github.com/fetburner/mirakc/pull/122)、D3 と D11a の両方）。未観測を消滅と扱わないようにする |
-| [#106](https://github.com/fetburner/mirakc/issues/106) | 更新の通知の後の読み出し失敗で、予約の更新を失う |
+| [#105](https://github.com/fetburner/mirakc/issues/105) | DB にない番組は、保存した section がその開始時刻を覆うときだけ消滅とする。同じ障害試験で、失敗になる予約が 53 件から 0 件になった |
+| [#106](https://github.com/fetburner/mirakc/issues/106) | 番組の読み出しに失敗したら、10 秒後にやり直す（単体テスト） |
 
-[#135](https://github.com/fetburner/mirakc/issues/135)（長く収集しないと古い番組がまた返る）は main での
-再現を確かめる。再現すれば、SQLite とは別の修正にする。
+残る点: 番組が別の segment に移り、移った先を収集していない場合の扱い。番組が 1 件もない日の予約は
+残り続ける。
+
+[#135](https://github.com/fetburner/mirakc/issues/135)（長く収集しないと古い番組がまた返る）は `main` で
+再現し、`main` で直した（[#137](https://github.com/fetburner/mirakc/pull/137)）。D11a の PoC には、この
+修正を取り込んでいないので、本実装は `main` の修正の上に作る。
+
+**単一の接続**（[#139](https://github.com/fetburner/mirakc/pull/139)）: 4 接続と比べて、全件を取得している
+間の 1 件の取得の p99 が 1.9 → 35 ms、録画試験の peak RSS が 69 → 105 MiB になる。どちらも予算内で
+ある。
+
+**番組の取り込み**（[#140](https://github.com/fetburner/mirakc/pull/140)）: D11a は今もサービスごとに
+1 transaction で保存する。差分を SQL に任せる形（条件付きの UPSERT）は、速さが同じで
+`write_programs` の認知的複雑度が 9 → 3 になる。全件を入れ直す形は、変更がなくても約 128 MiB を
+書くので採らない。
 
 **出す前に確かめること:**
 
-- D11a と単一の接続を合わせた構成を、2 接続と D3 と同じ条件で測る（一括の取り込みの並走を含む）。
-- サービス単位の取り込み（#136）と、SQL の差分検出（#92）。
-- ARM64 の実機と barrier が有効な filesystem（[#33](https://github.com/fetburner/mirakc/issues/33)）、
-  ENOSPC と EIO、日付をまたぐ収集。
+- ARM64 の実機と barrier が有効な filesystem（[#33](https://github.com/fetburner/mirakc/issues/33)）。
+- ENOSPC と EIO、日付をまたぐ収集。
+- rollback journal と、`MALLOC_MMAP_THRESHOLD_` を固定した録画試験（どちらも D11a では未実施）。
 
 前の案（D3、`schedules.json` を取り込み、今の契約を保つ）は、D11a の契約の変更が合意できない場合の
 代わりとして残す。
@@ -395,7 +409,7 @@ B6 では、B が取り込んだ JSON を消さないことも分かった。rec
 ## 採用する場合の作業の分け方（案。未起票）
 
 1. EPG の最小の DB（上の最初の PR）。SQLite の依存、専用の worker、スキーマと版の管理を含む
-2. 収集と取り込みの改善（#136、#92、#93）
+2. 収集と取り込みの改善（#92 の UPSERT、次に #93 と時計の取得のサービス単位化）
 3. 予約と履歴の保存
 4. record の保存と、録画の一覧を読みながら JSON にする変更（#15）
 5. 録画の資産の JSON の取り込みと起動時の照合、書き戻し、バックアップ
