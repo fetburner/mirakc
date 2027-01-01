@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use actlet::prelude::*;
 use chrono::DateTime;
+use chrono::Days;
 use chrono::Duration;
 use chrono::NaiveDate;
 use chrono_jst::Jst;
@@ -905,6 +906,14 @@ impl EpgSchedule {
             }
             None => self.start_index = 0,
         }
+
+        // Units which have not been collected for a long time come back as the ring buffer
+        // rotates.  Drop the ones older than yesterday.
+        for unit in self.units.iter_mut() {
+            if unit.date().is_some_and(|date| date + Days::new(1) < today) {
+                *unit = Default::default();
+            }
+        }
     }
 
     fn update(&mut self, section: EitSection) {
@@ -1427,6 +1436,50 @@ mod tests {
 
         sched.update_start_index(date); // today + 9 days
         assert_eq!(sched.start_index, 0);
+    }
+
+    #[test]
+    fn test_epg_schedule_drops_old_programs_after_a_long_stop() {
+        let id = ServiceId::from((1, 2));
+        let today = Jst::today();
+        let mut sched = EpgSchedule::new(id);
+
+        // The last collection was 30 days ago and it filled all the units.
+        // Event IDs are distinct so that the programs do not overwrite each other.
+        let mut date = today - Days::new(30);
+        for (i, unit) in sched.units.iter_mut().enumerate() {
+            let mut section = create_epg_section(date);
+            section.events[0].event_id = (100 + i as u16).into();
+            unit.segments[0].basic_sections[0] = Some(section);
+            date = date.succ_opt().unwrap();
+        }
+
+        // Then all the days which EIT[schedule] covers are collected again.
+        sched.update_start_index(today);
+        for day in 0..8u8 {
+            let section = create_epg_section(today + Days::new(day.into()));
+            sched.update(EitSection {
+                original_network_id: id.nid(),
+                transport_stream_id: 0.into(),
+                service_id: id.sid(),
+                table_id: 0x50 + (day / 4) as u16,
+                section_number: (day % 4) * 64,
+                last_section_number: 0xF8,
+                segment_last_section_number: (day % 4) * 64,
+                version_number: 1,
+                events: section.events,
+            });
+        }
+        sched.collect_programs();
+
+        let old: Vec<_> = sched
+            .programs
+            .values()
+            .filter_map(|program| program.start_at)
+            .map(|start_at| start_at.date_naive())
+            .filter(|&date| date + Days::new(1) < today)
+            .collect();
+        assert!(old.is_empty(), "old programs: {old:?}");
     }
 
     #[test]
