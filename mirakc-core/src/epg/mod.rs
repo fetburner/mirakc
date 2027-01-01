@@ -20,6 +20,7 @@ use actlet::prelude::*;
 use chrono::DateTime;
 use chrono::Duration;
 use chrono::NaiveDate;
+use chrono::Timelike;
 use chrono_jst::Jst;
 use chrono_jst::serde::duration_milliseconds_option;
 use chrono_jst::serde::ts_milliseconds_option;
@@ -278,15 +279,38 @@ impl<T> Epg<T> {
         program.ok_or(Error::ProgramNotFound)
     }
 
+    // A program which is not in the database has been removed only if the sections covering its
+    // start time are saved.  Otherwise, e.g. just after the database was rebuilt, nothing is known
+    // about it.
     async fn programs_by_ids(
         &self,
-        program_ids: Vec<ProgramId>,
-    ) -> Result<HashMap<ProgramId, EpgProgram>, Error> {
-        Ok(self
+        programs: Vec<(ProgramId, Option<DateTime<Jst>>)>,
+    ) -> Result<ProgramsByIds, Error> {
+        let found = self
             .store
-            .programs_by_ids(program_ids)
+            .programs_by_ids(programs.iter().map(|&(id, _)| id).collect())
             .await
-            .map_err(anyhow::Error::from)?)
+            .map_err(anyhow::Error::from)?;
+        let mut unknown = HashSet::new();
+        let mut schedules: HashMap<ServiceId, EpgSchedule> = HashMap::new();
+        for (program_id, start_at) in programs {
+            if found.contains_key(&program_id) {
+                continue;
+            }
+            let service_id = ServiceId::from(program_id);
+            if let std::collections::hash_map::Entry::Vacant(entry) = schedules.entry(service_id) {
+                let schedule = self
+                    .store
+                    .load(service_id)
+                    .await
+                    .map_err(anyhow::Error::from)?;
+                entry.insert(schedule);
+            }
+            if !start_at.is_some_and(|start_at| schedules[&service_id].covers(start_at)) {
+                unknown.insert(program_id);
+            }
+        }
+        Ok(ProgramsByIds { found, unknown })
     }
 
     // Must be called before other load functions.
@@ -701,9 +725,16 @@ impl ProgramsReader {
 // query programs by IDs
 
 #[derive(Message)]
-#[reply(Result<HashMap<ProgramId, EpgProgram>, Error>)]
+#[reply(Result<ProgramsByIds, Error>)]
 pub struct QueryProgramsByIds {
-    pub program_ids: Vec<ProgramId>,
+    /// Program IDs and their start times which the caller knows.
+    pub programs: Vec<(ProgramId, Option<DateTime<Jst>>)>,
+}
+
+pub struct ProgramsByIds {
+    pub found: HashMap<ProgramId, EpgProgram>,
+    /// Programs which are not found but may still exist.
+    pub unknown: HashSet<ProgramId>,
 }
 
 #[async_trait]
@@ -718,8 +749,8 @@ where
         msg: QueryProgramsByIds,
         _ctx: &mut Context<Self>,
     ) -> <QueryProgramsByIds as Message>::Reply {
-        tracing::debug!(msg.name = "QueryProgramsByIds", len = msg.program_ids.len());
-        self.programs_by_ids(msg.program_ids).await
+        tracing::debug!(msg.name = "QueryProgramsByIds", len = msg.programs.len());
+        self.programs_by_ids(msg.programs).await
     }
 }
 
@@ -1061,6 +1092,14 @@ impl EpgSchedule {
         }
     }
 
+    // Whether the saved sections tell every program which starts at `start_at`.
+    fn covers(&self, start_at: DateTime<Jst>) -> bool {
+        let segment = start_at.hour() as usize / 3;
+        self.units.iter().any(|unit| {
+            unit.date() == Some(start_at.date_naive()) && unit.segments[segment].is_complete()
+        })
+    }
+
     fn unit_of(&self, section: &EitSection) -> usize {
         (self.start_index + section.unit_index()) % Self::MAX_DAYS
     }
@@ -1136,10 +1175,20 @@ struct EpgSegment {
     // Sections of EIT[schedule extended].
     // table_id in 0x58..=0x5F.
     extended_sections: [Option<EpgSection>; Self::NUM_SECTIONS],
+    // The number of basic sections which the segment has, or zero while none has been collected.
+    #[serde(default)]
+    num_sections: usize,
 }
 
 impl EpgSegment {
     const NUM_SECTIONS: usize = 8;
+
+    fn is_complete(&self) -> bool {
+        self.num_sections > 0
+            && self.basic_sections[..self.num_sections]
+                .iter()
+                .all(Option::is_some)
+    }
 
     fn date(&self) -> Option<NaiveDate> {
         self.basic_sections
@@ -1177,6 +1226,10 @@ impl EpgSegment {
         let n = section.last_section_index() + 1;
         for section in sections.iter_mut().take(Self::NUM_SECTIONS).skip(n) {
             *section = None;
+        }
+
+        if section.is_basic() {
+            self.num_sections = n;
         }
 
         let i = section.section_index();
@@ -1799,6 +1852,41 @@ mod tests {
 
         sched.update_start_index(date); // today + 9 days
         assert_eq!(sched.start_index, 0);
+    }
+
+    #[test]
+    fn test_epg_schedule_covers() {
+        let today = Jst::today();
+        let at = |date: NaiveDate, hour| {
+            date.and_hms_opt(hour, 0, 0)
+                .unwrap()
+                .and_local_timezone(Jst)
+                .unwrap()
+        };
+        let mut sched = EpgSchedule::new(ServiceId::from((1, 2)));
+        // Nothing is known, e.g. just after the database was rebuilt.
+        assert!(!sched.covers(at(today, 1)));
+
+        // One of the two sections of the segment from 0:00 to 3:00.
+        let section = |section_number| EitSection {
+            original_network_id: 1.into(),
+            transport_stream_id: 0.into(),
+            service_id: 2.into(),
+            table_id: 0x50,
+            section_number,
+            last_section_number: 0xF8,
+            segment_last_section_number: 0x01,
+            version_number: 1,
+            events: create_epg_section(today).events,
+        };
+        sched.update(section(0));
+        assert!(!sched.covers(at(today, 1)));
+
+        sched.update(section(1));
+        assert!(sched.covers(at(today, 1)));
+        // Other segments and days have not been collected.
+        assert!(!sched.covers(at(today, 3)));
+        assert!(!sched.covers(at(today.succ_opt().unwrap(), 1)));
     }
 
     #[test]

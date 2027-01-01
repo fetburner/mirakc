@@ -4,6 +4,10 @@ use indexmap::indexmap;
 #[derive(Clone)]
 pub(crate) struct EpgStub;
 
+/// `QueryProgramsByIds` fails only at the first time for the programs of this service.
+pub(crate) const FLAKY_SID: u16 = 0xFFF0;
+static FLAKY_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[async_trait]
 impl Call<QueryChannels> for EpgStub {
     async fn call(&self, _msg: QueryChannels) -> actlet::Result<<QueryChannels as Message>::Reply> {
@@ -118,15 +122,23 @@ impl Call<QueryProgramsByIds> for EpgStub {
     ) -> actlet::Result<<QueryProgramsByIds as Message>::Reply> {
         // The same programs as `QueryPrograms` returns.
         let mut programs = std::collections::HashMap::new();
-        for program_id in msg.program_ids.into_iter() {
+        for (program_id, _) in msg.programs.into_iter() {
             let (service_id, eid) = program_id.into();
+            if service_id.sid().value() == FLAKY_SID
+                && !FLAKY_FAILED.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Ok(Err(Error::from(anyhow::anyhow!("Failed to read"))));
+            }
             if let Ok(service_programs) = self.call(QueryPrograms { service_id }).await? {
                 if let Some(program) = service_programs.get(&eid) {
                     programs.insert(program_id, program.clone());
                 }
             }
         }
-        Ok(Ok(programs))
+        Ok(Ok(ProgramsByIds {
+            found: programs,
+            unknown: Default::default(),
+        }))
     }
 }
 

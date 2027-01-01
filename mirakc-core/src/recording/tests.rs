@@ -254,6 +254,39 @@ async fn test_retry_to_save_schedules() {
     }
 }
 
+#[test(tokio::test(start_paused = true))]
+async fn test_retry_to_read_programs() {
+    let start_at = Jst::now() + Duration::try_hours(1).unwrap();
+    let service_id = ServiceId::from((0, crate::epg::stub::FLAKY_SID));
+
+    let temp_dir = TempDir::new().unwrap();
+    let config = config_for_test(temp_dir.path());
+
+    let mut manager = recording_manager!(config.clone());
+    manager
+        .add_schedule(recording_schedule!(
+            RecordingScheduleState::Scheduled,
+            program!((service_id, 1.into()), start_at, "1h"),
+            service!((0, 1), "sv", channel_gr!("ch", "ch")),
+            recording_options!("1.m2ts", 0)
+        ))
+        .unwrap();
+    manager.save().await.unwrap();
+    let system = System::new();
+    {
+        let manager = system.spawn_actor(recording_manager!(config.clone())).await;
+
+        manager.emit(epg::ProgramsUpdated { service_id }).await;
+        let schedules = manager.call(QueryRecordingSchedules).await.unwrap();
+        let before = schedules[0].program.start_at;
+
+        // Without another notification.
+        tokio::time::sleep(std::time::Duration::from_secs(SAVE_RETRY_SECS + 1)).await;
+        let schedules = manager.call(QueryRecordingSchedules).await.unwrap();
+        assert_ne!(schedules[0].program.start_at, before);
+    }
+}
+
 async fn saved_state(config: &Arc<Config>) -> RecordingScheduleState {
     let mut manager = recording_manager!(config.clone());
     manager.load_schedules().await;
@@ -2728,7 +2761,7 @@ async fn test_update_schedules_by_epg_programs() {
         .update_schedules_by_epg_programs(now, (0, 1).into())
         .await;
     manager.emit_pending_events().await;
-    assert!(changed);
+    assert_matches!(changed, Ok(true));
     assert_eq!(manager.schedules.len(), 1);
     assert!(manager.schedules.contains_key(&(0, 1, 1).into()));
     assert!(!manager.schedules.contains_key(&(0, 1, 2).into()));
@@ -2737,7 +2770,7 @@ async fn test_update_schedules_by_epg_programs() {
         .update_schedules_by_epg_programs(now, (0, 0).into())
         .await;
     manager.emit_pending_events().await;
-    assert!(!changed);
+    assert_matches!(changed, Ok(false));
 }
 
 #[test(tokio::test)]
@@ -2777,7 +2810,7 @@ async fn test_update_schedules_by_epg_programs_rescheduled() {
         .update_schedules_by_epg_programs(now, (0, 1).into())
         .await;
     manager.emit_pending_events().await;
-    assert!(changed);
+    assert_matches!(changed, Ok(true));
     assert_eq!(manager.schedules.len(), 1);
     assert_matches!(manager.schedules.get(&(0, 1, 1).into()), Some(schedule) => {
         assert_matches!(schedule.state, RecordingScheduleState::Scheduled);
@@ -2827,7 +2860,7 @@ async fn test_update_schedules_by_epg_programs_back_to_queue() {
         .update_schedules_by_epg_programs(now, (0, 1).into())
         .await;
     manager.emit_pending_events().await;
-    assert!(changed);
+    assert_matches!(changed, Ok(true));
     assert_eq!(
         manager.schedules[&(0, 1, 1).into()].state,
         RecordingScheduleState::Scheduled
@@ -2866,8 +2899,53 @@ async fn test_update_schedules_by_epg_programs_fails() {
     let changed = manager
         .update_schedules_by_epg_programs(now, (0, 1).into())
         .await;
-    assert!(!changed);
+    assert_matches!(changed, Err(_));
     assert_eq!(manager.schedules.len(), 1);
+}
+
+// A program which is not found but may still exist keeps its schedule, e.g. just after the
+// database of the EPG was rebuilt.
+#[test(tokio::test)]
+async fn test_update_schedules_by_epg_programs_unknown() {
+    let temp_dir = TempDir::new().unwrap();
+    let config = config_for_test(temp_dir.path());
+
+    let mut epg = MockEpg::new();
+    epg.expect_call().returning(|msg| {
+        Ok(Ok(crate::epg::ProgramsByIds {
+            found: Default::default(),
+            unknown: msg.programs.iter().map(|&(id, _)| id).collect(),
+        }))
+    });
+
+    let mut manager = recording_manager!(
+        config,
+        TunerManagerStub::default(),
+        epg,
+        OnairProgramManagerStub
+    );
+    let mut failed_mock = MockRecordingFailedValidator::new();
+    failed_mock.expect_emit().never();
+    manager.recording_failed.register(Emitter::new(failed_mock));
+
+    let now = Jst::now();
+    let schedule = recording_schedule!(
+        RecordingScheduleState::Scheduled,
+        program!((0, 1, 1), now),
+        service!((0, 1), "sv", channel_gr!("ch", "ch")),
+        recording_options!("1.m2ts", 0)
+    );
+    assert_matches!(manager.add_schedule(schedule), Ok(()));
+
+    let changed = manager
+        .update_schedules_by_epg_programs(now, (0, 1).into())
+        .await;
+    manager.emit_pending_events().await;
+    assert_matches!(changed, Ok(false));
+    assert_matches!(
+        manager.schedules[&(0, 1, 1).into()].state,
+        RecordingScheduleState::Scheduled
+    );
 }
 
 // The program comes back in EIT[p/f] without changing its start time.
@@ -3576,11 +3654,15 @@ async fn append(path: &Path, data: &[u8]) {
     file.flush().await.unwrap();
 }
 
-fn by_id(programs: Vec<EpgProgram>) -> std::collections::HashMap<ProgramId, EpgProgram> {
-    programs
+fn by_id(programs: Vec<EpgProgram>) -> crate::epg::ProgramsByIds {
+    let found = programs
         .into_iter()
         .map(|program| (program.id, program))
-        .collect()
+        .collect();
+    crate::epg::ProgramsByIds {
+        found,
+        unknown: Default::default(),
+    }
 }
 
 mockall::mock! {

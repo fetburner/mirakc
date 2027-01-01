@@ -106,6 +106,8 @@ pub struct RecordingManager<T, E, O> {
     timer_token: Option<CancellationToken>,
     // Set while the schedules or records in memory have not been saved and a retry is waiting.
     save_retry_token: Option<CancellationToken>,
+    // Services whose programs could not be read and are waiting to be read again.
+    program_retry_tokens: HashMap<ServiceId, CancellationToken>,
     // Records which have not been saved.
     unsaved_records: IndexMap<RecordId, UnsavedRecord>,
     // Events about changes which may not have been saved.  They are sent after everything is saved,
@@ -142,6 +144,7 @@ impl<T, E, O> RecordingManager<T, E, O> {
             recorders: Default::default(),
             timer_token: None,
             save_retry_token: None,
+            program_retry_tokens: Default::default(),
             unsaved_records: Default::default(),
             pending_events: Default::default(),
             listed_services: Default::default(),
@@ -2919,13 +2922,28 @@ where
     async fn handle(&mut self, msg: epg::ProgramsUpdated, ctx: &mut Context<Self>) {
         tracing::debug!(msg.name = "ProgramsUpdated", %msg.service_id);
         let now = Jst::now();
-        let changed = self
-            .update_schedules_by_epg_programs(now, msg.service_id)
-            .await;
-        if changed {
-            self.commit_or_retry(ctx).await;
-            self.rebuild_queue();
-            self.set_timer(ctx);
+        let service_id = msg.service_id;
+        // This run takes over the retry of the service if any.
+        if let Some(token) = self.program_retry_tokens.remove(&service_id) {
+            token.cancel();
+        }
+        match self.update_schedules_by_epg_programs(now, service_id).await {
+            Ok(false) => {}
+            Ok(true) => {
+                self.commit_or_retry(ctx).await;
+                self.rebuild_queue();
+                self.set_timer(ctx);
+            }
+            // The next notification may be many hours later.
+            Err(err) => {
+                tracing::error!(%err, %service_id, "Failed to update schedules");
+                let emitter = ctx.emitter();
+                let (_, token) = ctx.spawn_task(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(SAVE_RETRY_SECS)).await;
+                    emitter.emit(epg::ProgramsUpdated { service_id }).await;
+                });
+                self.program_retry_tokens.insert(service_id, token);
+            }
         }
     }
 }
@@ -2938,7 +2956,7 @@ where
         &mut self,
         now: DateTime<Jst>,
         service_id: ServiceId,
-    ) -> bool {
+    ) -> Result<bool, Error> {
         // Reading the programs of a service may be costly.
         // Only the programs of the schedules are read, which may be costly.
         let program_ids = self
@@ -2950,35 +2968,32 @@ where
             .map(|(&program_id, _)| program_id)
             .collect_vec();
         if program_ids.is_empty() {
-            return false;
+            return Ok(false);
         }
         let num_schedules = program_ids.len();
         // For the measurement of #18.
         let started = std::time::Instant::now();
 
-        let programs = match self
+        let programs = self
             .epg
             .call(QueryProgramsByIds {
-                program_ids: program_ids.clone(),
+                programs: program_ids
+                    .iter()
+                    .map(|&id| (id, self.schedules[&id].program.start_at))
+                    .collect(),
             })
             .await
             .map_err(Error::from)
-            .and_then(|result| result)
-        {
-            Ok(programs) => programs,
-            Err(err) => {
-                tracing::error!(%err, %service_id, "Failed to update schedules");
-                return false;
-            }
-        };
+            .and_then(|result| result)?;
 
         let mut changed = false;
         let mut removed = vec![];
         let mut rescheduled = vec![];
 
         for program_id in program_ids {
-            let program = match programs.get(&program_id) {
+            let program = match programs.found.get(&program_id) {
                 Some(program) => program,
+                None if programs.unknown.contains(&program_id) => continue,
                 None => {
                     removed.push(program_id);
                     changed = true;
@@ -3034,7 +3049,7 @@ where
             elapsed_us = started.elapsed().as_micros() as u64,
             "Updated schedules",
         );
-        changed
+        Ok(changed)
     }
 }
 
