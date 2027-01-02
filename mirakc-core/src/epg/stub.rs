@@ -4,9 +4,13 @@ use indexmap::indexmap;
 #[derive(Clone)]
 pub(crate) struct EpgStub;
 
-/// `QueryProgramsByIds` fails only at the first time for the programs of this service.
-pub(crate) const FLAKY_SID: u16 = 0xFFF0;
-static FLAKY_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `QueryProgramsByIds` fails only at the first time for the programs of each of these services.
+/// One for each test, because the tests can run in the same process.
+pub(crate) const FLAKY_SIDS: [u16; 2] = [0xFFF0, 0xFFF1];
+static FLAKY_FAILED: [std::sync::atomic::AtomicBool; 2] = [
+    std::sync::atomic::AtomicBool::new(false),
+    std::sync::atomic::AtomicBool::new(false),
+];
 
 #[async_trait]
 impl Call<QueryChannels> for EpgStub {
@@ -124,8 +128,10 @@ impl Call<QueryProgramsByIds> for EpgStub {
         let mut programs = std::collections::HashMap::new();
         for (program_id, _) in msg.programs.into_iter() {
             let (service_id, eid) = program_id.into();
-            if service_id.sid().value() == FLAKY_SID
-                && !FLAKY_FAILED.swap(true, std::sync::atomic::Ordering::SeqCst)
+            if let Some(i) = FLAKY_SIDS
+                .iter()
+                .position(|&sid| sid == service_id.sid().value())
+                && !FLAKY_FAILED[i].swap(true, std::sync::atomic::Ordering::SeqCst)
             {
                 return Ok(Err(Error::from(anyhow::anyhow!("Failed to read"))));
             }

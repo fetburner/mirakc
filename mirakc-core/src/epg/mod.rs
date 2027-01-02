@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use actlet::prelude::*;
 use chrono::DateTime;
+use chrono::Days;
 use chrono::Duration;
 use chrono::NaiveDate;
 use chrono::Timelike;
@@ -65,6 +66,8 @@ pub struct Epg<T> {
     store: Store,
     // The segments of `schedules` which differ from the saved ones.
     changed: HashSet<SegmentKey>,
+    // What the collections of `schedules` have received.
+    observations: HashMap<ServiceId, Observation>,
     // The day when the programs of a service have last been compared with the database and
     // written.  Unless a section is changed or the day changes, they are the same.
     programs_written: HashMap<ServiceId, NaiveDate>,
@@ -85,6 +88,7 @@ impl<T> Epg<T> {
             schedules: Default::default(),
             store,
             changed: Default::default(),
+            observations: Default::default(),
             programs_written: Default::default(),
             service_updated: Default::default(),
             clocks_updated: Default::default(),
@@ -197,6 +201,8 @@ impl<T> Epg<T> {
         }
         if let Some(sched) = self.schedules.get_mut(&service_id) {
             Arc::make_mut(sched).update_start_index(today);
+            self.observations
+                .insert(service_id, Observation::new(Jst::now()));
         }
     }
 
@@ -205,6 +211,9 @@ impl<T> Epg<T> {
         let Some(sched) = self.schedules.get_mut(&service_id) else {
             return;
         };
+        if let Some(observation) = self.observations.get_mut(&service_id) {
+            observation.observe(&section);
+        }
         // Most of the sections are the same as those of the previous collection.
         if !sched.is_changed_by(&section) {
             return;
@@ -233,9 +242,19 @@ impl<T> Epg<T> {
             .collect_vec();
         self.changed.retain(|key| key.service_id != service_id);
         let today = Jst::today();
-        let write_programs =
-            self.programs_written.get(&service_id) != Some(&today) || !segments.is_empty();
-        match self.store.save(schedule, segments, write_programs).await {
+        // The units dropped as old ones have to be removed from the database too.
+        let write_programs = self.programs_written.get(&service_id) != Some(&today)
+            || !segments.is_empty()
+            || !schedule.dropped_units.is_empty();
+        let complete_from = self
+            .observations
+            .remove(&service_id)
+            .and_then(|observation| observation.complete_from(Jst::now()));
+        match self
+            .store
+            .save(schedule, segments, write_programs, complete_from)
+            .await
+        {
             Ok(()) => {
                 self.programs_written.insert(service_id, today);
             }
@@ -279,9 +298,9 @@ impl<T> Epg<T> {
         program.ok_or(Error::ProgramNotFound)
     }
 
-    // A program which is not in the database has been removed only if the sections covering its
-    // start time are saved.  Otherwise, e.g. just after the database was rebuilt, nothing is known
-    // about it.
+    // A program which is not in the database has been removed only if the last collection has
+    // received every section which could hold it.  Otherwise, e.g. just after the database was
+    // rebuilt or when the collection was stopped halfway, nothing is known about it.
     async fn programs_by_ids(
         &self,
         programs: Vec<(ProgramId, Option<DateTime<Jst>>)>,
@@ -292,21 +311,24 @@ impl<T> Epg<T> {
             .await
             .map_err(anyhow::Error::from)?;
         let mut unknown = HashSet::new();
-        let mut schedules: HashMap<ServiceId, EpgSchedule> = HashMap::new();
+        let mut complete_from: HashMap<ServiceId, Option<DateTime<Jst>>> = HashMap::new();
         for (program_id, start_at) in programs {
             if found.contains_key(&program_id) {
                 continue;
             }
             let service_id = ServiceId::from(program_id);
-            if let std::collections::hash_map::Entry::Vacant(entry) = schedules.entry(service_id) {
-                let schedule = self
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                complete_from.entry(service_id)
+            {
+                let from = self
                     .store
-                    .load(service_id)
+                    .complete_from(service_id)
                     .await
                     .map_err(anyhow::Error::from)?;
-                entry.insert(schedule);
+                entry.insert(from);
             }
-            if !start_at.is_some_and(|start_at| schedules[&service_id].covers(start_at)) {
+            let removed = matches!((complete_from[&service_id], start_at), (Some(from), Some(at)) if at >= from);
+            if !removed {
                 unknown.insert(program_id);
             }
         }
@@ -1036,6 +1058,93 @@ fn remove_database(path: &Path) {
     }
 }
 
+// What one collection has received of H-EIT[schedule basic] of a service.  Only this tells that a
+// program does not exist any longer: a program which has moved is found in its new place only if
+// every segment which can hold it has been received.
+struct Observation {
+    started_at: DateTime<Jst>,
+    // table_id 0x50 and 0x51, which hold 4 days each.
+    tables: [TableObservation; 2],
+}
+
+#[derive(Default)]
+struct TableObservation {
+    last_segment: Option<usize>,
+    segments: [Option<SegmentObservation>; 32],
+}
+
+#[derive(Clone, Copy)]
+struct SegmentObservation {
+    version: u8,
+    num_sections: u8,
+    // The sections which have been received, one bit for each.
+    received: u8,
+}
+
+impl Observation {
+    fn new(started_at: DateTime<Jst>) -> Self {
+        Observation {
+            started_at,
+            tables: Default::default(),
+        }
+    }
+
+    fn observe(&mut self, section: &EitSection) {
+        if !section.is_basic() {
+            return;
+        }
+        let Some(table) = self.tables.get_mut(section.table_id as usize - 0x50) else {
+            return;
+        };
+        let last_segment = section.last_section_number as usize / 8;
+        table.last_segment = table.last_segment.max(Some(last_segment));
+        let slot = &mut table.segments[section.section_number as usize / 8];
+        let num_sections = section.segment_last_section_number % 8 + 1;
+        // Sections of another version don't tell about the same segment.
+        let received = match slot {
+            Some(segment)
+                if segment.version == section.version_number
+                    && segment.num_sections == num_sections =>
+            {
+                segment.received
+            }
+            _ => 0,
+        };
+        *slot = Some(SegmentObservation {
+            version: section.version_number,
+            num_sections,
+            received: received | (1 << (section.section_number % 8)),
+        });
+    }
+
+    /// Returns the time after which every program is known, if every segment from the one in
+    /// which the collection started to the last one has been received.
+    fn complete_from(&self, now: DateTime<Jst>) -> Option<DateTime<Jst>> {
+        // The tables are relative to the day.
+        if now.date_naive() != self.started_at.date_naive() {
+            return None;
+        }
+        // Sections of the past may not be sent.
+        let first_segment = self.started_at.hour() as usize / 3;
+        for (i, table) in self.tables.iter().enumerate() {
+            let first = if i == 0 { first_segment } else { 0 };
+            let complete = (first..=table.last_segment?).all(|n| {
+                table.segments[n].is_some_and(|segment| {
+                    segment.received == u8::MAX >> (8 - segment.num_sections)
+                })
+            });
+            if !complete {
+                return None;
+            }
+        }
+        self.started_at
+            .date_naive()
+            .and_hms_opt(first_segment as u32 * 3, 0, 0)?
+            .and_local_timezone(Jst)
+            .single()
+    }
+}
+
 // EpgSchedule holds sections of H-EIT[schedule basic] and H-EIT[schedule extended]
 // for a particular service.  See ARIB TR-B14 for details.
 #[derive(Clone, Deserialize, Serialize)]
@@ -1051,6 +1160,9 @@ struct EpgSchedule {
     // Whether `programs` has been made from the current sections.
     #[serde(skip)]
     collected: bool,
+    // The indexes of the units which have been dropped since it was loaded.
+    #[serde(skip)]
+    dropped_units: Vec<usize>,
 }
 
 impl EpgSchedule {
@@ -1063,6 +1175,7 @@ impl EpgSchedule {
             start_index: 0,
             programs: Default::default(),
             collected: false,
+            dropped_units: Default::default(),
         }
     }
 
@@ -1090,14 +1203,15 @@ impl EpgSchedule {
             }
             None => self.start_index = 0,
         }
-    }
 
-    // Whether the saved sections tell every program which starts at `start_at`.
-    fn covers(&self, start_at: DateTime<Jst>) -> bool {
-        let segment = start_at.hour() as usize / 3;
-        self.units.iter().any(|unit| {
-            unit.date() == Some(start_at.date_naive()) && unit.segments[segment].is_complete()
-        })
+        // Units which have not been collected for a long time come back as the ring buffer
+        // rotates.  Drop the ones older than yesterday (#135).
+        for (index, unit) in self.units.iter_mut().enumerate() {
+            if unit.date().is_some_and(|date| date + Days::new(1) < today) {
+                *unit = Default::default();
+                self.dropped_units.push(index);
+            }
+        }
     }
 
     fn unit_of(&self, section: &EitSection) -> usize {
@@ -1175,20 +1289,10 @@ struct EpgSegment {
     // Sections of EIT[schedule extended].
     // table_id in 0x58..=0x5F.
     extended_sections: [Option<EpgSection>; Self::NUM_SECTIONS],
-    // The number of basic sections which the segment has, or zero while none has been collected.
-    #[serde(default)]
-    num_sections: usize,
 }
 
 impl EpgSegment {
     const NUM_SECTIONS: usize = 8;
-
-    fn is_complete(&self) -> bool {
-        self.num_sections > 0
-            && self.basic_sections[..self.num_sections]
-                .iter()
-                .all(Option::is_some)
-    }
 
     fn date(&self) -> Option<NaiveDate> {
         self.basic_sections
@@ -1226,10 +1330,6 @@ impl EpgSegment {
         let n = section.last_section_index() + 1;
         for section in sections.iter_mut().take(Self::NUM_SECTIONS).skip(n) {
             *section = None;
-        }
-
-        if section.is_basic() {
-            self.num_sections = n;
         }
 
         let i = section.section_index();
@@ -1854,39 +1954,122 @@ mod tests {
         assert_eq!(sched.start_index, 0);
     }
 
-    #[test]
-    fn test_epg_schedule_covers() {
-        let today = Jst::today();
-        let at = |date: NaiveDate, hour| {
-            date.and_hms_opt(hour, 0, 0)
-                .unwrap()
-                .and_local_timezone(Jst)
-                .unwrap()
-        };
-        let mut sched = EpgSchedule::new(ServiceId::from((1, 2)));
-        // Nothing is known, e.g. just after the database was rebuilt.
-        assert!(!sched.covers(at(today, 1)));
+    fn jst(date: NaiveDate, hour: u32) -> DateTime<Jst> {
+        date.and_hms_opt(hour, 0, 0)
+            .unwrap()
+            .and_local_timezone(Jst)
+            .unwrap()
+    }
 
-        // One of the two sections of the segment from 0:00 to 3:00.
-        let section = |section_number| EitSection {
+    // The section of the segment of the table, which has `num_sections` sections.
+    fn basic_section(
+        table_id: u16,
+        segment: u8,
+        section: u8,
+        num_sections: u8,
+        version_number: u8,
+    ) -> EitSection {
+        EitSection {
             original_network_id: 1.into(),
             transport_stream_id: 0.into(),
             service_id: 2.into(),
-            table_id: 0x50,
-            section_number,
+            table_id,
+            section_number: segment * 8 + section,
             last_section_number: 0xF8,
-            segment_last_section_number: 0x01,
-            version_number: 1,
-            events: create_epg_section(today).events,
-        };
-        sched.update(section(0));
-        assert!(!sched.covers(at(today, 1)));
+            segment_last_section_number: segment * 8 + num_sections - 1,
+            version_number,
+            events: Vec::new(),
+        }
+    }
 
-        sched.update(section(1));
-        assert!(sched.covers(at(today, 1)));
-        // Other segments and days have not been collected.
-        assert!(!sched.covers(at(today, 3)));
-        assert!(!sched.covers(at(today.succ_opt().unwrap(), 1)));
+    // Every segment from the one which starts at 6:00 on the first day.
+    fn whole_sections() -> Vec<EitSection> {
+        let first = (0x50, 2..32);
+        let second = (0x51, 0..32);
+        [first, second]
+            .into_iter()
+            .flat_map(|(table_id, segments)| {
+                segments.map(move |n| basic_section(table_id, n, 0, 1, 1))
+            })
+            .collect()
+    }
+
+    fn complete_from(sections: &[EitSection]) -> Option<DateTime<Jst>> {
+        let today = Jst::today();
+        let mut observation = Observation::new(jst(today, 7));
+        for section in sections {
+            observation.observe(section);
+        }
+        observation.complete_from(jst(today, 8))
+    }
+
+    #[test]
+    fn test_observation() {
+        let today = Jst::today();
+        let sections = whole_sections();
+        // The past segments of the day need not be received.
+        assert_eq!(complete_from(&sections), Some(jst(today, 6)));
+
+        // A missing segment, e.g. the one to which a program has moved.
+        for missing in [0, 10, sections.len() - 1] {
+            let mut sections = sections.clone();
+            sections.remove(missing);
+            assert_eq!(complete_from(&sections), None);
+        }
+        // Only one of the two tables.
+        assert_eq!(complete_from(&sections[..30]), None);
+        assert_eq!(complete_from(&sections[30..]), None);
+
+        // A segment which has two sections.
+        let mut two = sections.clone();
+        two[5] = basic_section(0x50, 7, 0, 2, 1);
+        assert_eq!(complete_from(&two), None);
+        two.push(basic_section(0x50, 7, 1, 2, 1));
+        assert_eq!(complete_from(&two), Some(jst(today, 6)));
+
+        // Sections of different versions don't make a segment, in either order.
+        for (first, second) in [(1, 2), (2, 1)] {
+            let mut mixed = sections.clone();
+            mixed[5] = basic_section(0x50, 7, 0, 2, first);
+            mixed.push(basic_section(0x50, 7, 1, 2, second));
+            assert_eq!(complete_from(&mixed), None);
+        }
+        // Until the whole of the new version is received.
+        let mut renewed = two.clone();
+        renewed.push(basic_section(0x50, 7, 1, 2, 2));
+        assert_eq!(complete_from(&renewed), None);
+        renewed.push(basic_section(0x50, 7, 0, 2, 2));
+        assert_eq!(complete_from(&renewed), Some(jst(today, 6)));
+
+        // The collection which went over midnight.
+        let mut observation = Observation::new(jst(today, 23));
+        for section in sections.iter() {
+            observation.observe(section);
+        }
+        assert_eq!(
+            observation.complete_from(jst(today.succ_opt().unwrap(), 0)),
+            None
+        );
+    }
+
+    #[test(tokio::test)]
+    async fn test_dropped_units_are_removed_from_the_database() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let id = ServiceId::from((1, 2));
+        let mut epg = create_epg_with_store(temp_dir.path(), id).await;
+        collect(&mut epg, id, &[(1, 30)]).await;
+        assert_eq!(epg.programs_of(id).await.unwrap().len(), 1);
+
+        // Collected again long after, with nothing about today.
+        let later = Jst::today() + Days::new(30);
+        epg.prepare_schedule(id, later).await;
+        epg.flush_schedule(id).await;
+        assert!(epg.programs_of(id).await.unwrap().is_empty());
+
+        // The old sections don't come back.
+        let restarted = create_epg_with_store(temp_dir.path(), id).await;
+        let schedule = restarted.store.load(id).await.unwrap();
+        assert!(schedule.units.iter().all(|unit| unit.date().is_none()));
     }
 
     #[test]

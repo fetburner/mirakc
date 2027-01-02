@@ -257,7 +257,23 @@ async fn test_retry_to_save_schedules() {
 #[test(tokio::test(start_paused = true))]
 async fn test_retry_to_read_programs() {
     let start_at = Jst::now() + Duration::try_hours(1).unwrap();
-    let service_id = ServiceId::from((0, crate::epg::stub::FLAKY_SID));
+    retry_to_read_programs(
+        crate::epg::stub::FLAKY_SIDS[0],
+        start_at,
+        SAVE_RETRY_SECS + 1,
+    )
+    .await;
+}
+
+#[test(tokio::test(start_paused = true))]
+async fn test_retry_to_read_programs_soon_before_the_start() {
+    let start_at = Jst::now() + Duration::try_seconds(19).unwrap();
+    retry_to_read_programs(crate::epg::stub::FLAKY_SIDS[1], start_at, 2).await;
+}
+
+// The start time of the schedule is updated `secs` after the notification whose query failed.
+async fn retry_to_read_programs(sid: u16, start_at: DateTime<Jst>, secs: u64) {
+    let service_id = ServiceId::from((0, sid));
 
     let temp_dir = TempDir::new().unwrap();
     let config = config_for_test(temp_dir.path());
@@ -281,7 +297,7 @@ async fn test_retry_to_read_programs() {
         let before = schedules[0].program.start_at;
 
         // Without another notification.
-        tokio::time::sleep(std::time::Duration::from_secs(SAVE_RETRY_SECS + 1)).await;
+        tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
         let schedules = manager.call(QueryRecordingSchedules).await.unwrap();
         assert_ne!(schedules[0].program.start_at, before);
     }

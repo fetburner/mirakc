@@ -12,6 +12,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use chrono::DateTime;
+use chrono_jst::Jst;
 use indexmap::IndexMap;
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
@@ -43,6 +45,15 @@ CREATE TABLE segments (
     PRIMARY KEY (service_id, unit, segment)
 ) STRICT;
 CREATE TABLE meta (key TEXT PRIMARY KEY) STRICT;
+";
+
+// The time in milliseconds after which every program of the service is known, if the last
+// collection has received every section.
+const COVERAGE_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS coverage (
+    service_id INTEGER PRIMARY KEY,
+    complete_from INTEGER NOT NULL
+) STRICT;
 ";
 
 // `seq` is the order of the programs of a service.  `api` is the JSON which the web API returns,
@@ -102,7 +113,7 @@ impl Store {
                     .map(|id| id.value() as i64)
                     .collect::<Vec<_>>();
                 let ids = serde_json::to_string(&ids).map_err(to_sql_error)?;
-                for table in ["segments", "programs"] {
+                for table in ["segments", "programs", "coverage"] {
                     let sql = format!(
                         "DELETE FROM {table} WHERE service_id NOT IN \
                          (SELECT value FROM json_each(?1))"
@@ -249,19 +260,51 @@ impl Store {
             .await
     }
 
-    /// Writes the changed segments of a schedule, and its programs if `programs` is set, in one
-    /// transaction.
+    /// See `COVERAGE_SCHEMA`.
+    pub async fn complete_from(&self, service_id: ServiceId) -> Result<Option<DateTime<Jst>>> {
+        self.db
+            .read(move |tx| {
+                let millis: Option<i64> = tx
+                    .prepare_cached("SELECT complete_from FROM coverage WHERE service_id = ?1")?
+                    .query_row([service_id.value() as i64], |row| row.get(0))
+                    .optional()?;
+                Ok(millis
+                    .and_then(DateTime::from_timestamp_millis)
+                    .map(|time| time.with_timezone(&Jst)))
+            })
+            .await
+    }
+
+    /// Writes the changed segments of a schedule, its programs if `programs` is set, and what the
+    /// collection has covered, in one transaction.
     pub async fn save(
         &self,
         schedule: Arc<EpgSchedule>,
         segments: Vec<SegmentKey>,
         programs: bool,
+        complete_from: Option<DateTime<Jst>>,
     ) -> Result<()> {
         self.db
             .write(move |tx| {
                 if programs {
                     write_programs(tx, &schedule)?;
                 }
+                let service_id = schedule.service_id.value() as i64;
+                for &unit in schedule.dropped_units.iter() {
+                    tx.prepare_cached("DELETE FROM segments WHERE service_id = ?1 AND unit = ?2")?
+                        .execute(params![service_id, unit as i64])?;
+                }
+                match complete_from {
+                    Some(from) => tx
+                        .prepare_cached(
+                            "INSERT OR REPLACE INTO coverage (service_id, complete_from) \
+                             VALUES (?1, ?2)",
+                        )?
+                        .execute(params![service_id, from.timestamp_millis()])?,
+                    None => tx
+                        .prepare_cached("DELETE FROM coverage WHERE service_id = ?1")?
+                        .execute([service_id])?,
+                };
                 let mut upsert = tx.prepare_cached(
                     "INSERT INTO segments (service_id, unit, segment, data) \
                      VALUES (?1, ?2, ?3, ?4) \
@@ -386,8 +429,10 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
     match version {
-        VERSION => return Ok(()),
+        // The table has been added without changing the version, which is enough for a PoC.
+        VERSION => tx.execute_batch(COVERAGE_SCHEMA)?,
         0 => {
+            tx.execute_batch(COVERAGE_SCHEMA)?;
             tx.execute_batch(SCHEMA)?;
             tx.execute_batch(PROGRAMS_SCHEMA)?;
         }

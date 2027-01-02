@@ -2937,9 +2937,10 @@ where
             // The next notification may be many hours later.
             Err(err) => {
                 tracing::error!(%err, %service_id, "Failed to update schedules");
+                let delay = self.program_retry_delay(now, service_id);
                 let emitter = ctx.emitter();
                 let (_, token) = ctx.spawn_task(async move {
-                    tokio::time::sleep(std::time::Duration::from_secs(SAVE_RETRY_SECS)).await;
+                    tokio::time::sleep(delay).await;
                     emitter.emit(epg::ProgramsUpdated { service_id }).await;
                 });
                 self.program_retry_tokens.insert(service_id, token);
@@ -2952,6 +2953,24 @@ impl<T, E, O> RecordingManager<T, E, O>
 where
     E: Call<QueryProgramsByIds>,
 {
+    // Sooner if a recording of the service is about to start, whose start time may have changed.
+    fn program_retry_delay(
+        &self,
+        now: DateTime<Jst>,
+        service_id: ServiceId,
+    ) -> std::time::Duration {
+        let margin = Duration::try_seconds(2 * SAVE_RETRY_SECS as i64).unwrap();
+        let soon = self.schedules.iter().any(|(&program_id, schedule)| {
+            ServiceId::from(program_id) == service_id
+                && !schedule.is_recording()
+                && schedule.program.start_at.is_some_and(|start_at| {
+                    // Not long ago, so that a long failure is not retried every second forever.
+                    now - margin < start_at && start_at < now + margin
+                })
+        });
+        std::time::Duration::from_secs(if soon { 1 } else { SAVE_RETRY_SECS })
+    }
+
     async fn update_schedules_by_epg_programs(
         &mut self,
         now: DateTime<Jst>,
