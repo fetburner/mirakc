@@ -176,12 +176,14 @@ impl Store {
         };
         db.read(move |tx| {
             let mut json = JsonArray::new();
-            let mut stmt =
-                tx.prepare_cached("SELECT api FROM programs WHERE service_id = ?1 ORDER BY seq")?;
+            let mut stmt = tx.prepare_cached(&format!(
+                "SELECT {} FROM programs WHERE service_id = ?1 ORDER BY seq",
+                api_column()
+            ))?;
             for service_id in service_ids.iter() {
                 let mut rows = stmt.query([service_id.value() as i64])?;
                 while let Some(row) = rows.next()? {
-                    json.push(row.get_ref(0)?.as_str()?.as_bytes());
+                    json.push(&api_json(row.get_ref(0)?.as_str()?)?);
                 }
             }
             Ok(json.finish())
@@ -192,11 +194,14 @@ impl Store {
     pub async fn program_json(&self, program_id: ProgramId) -> Result<Option<Vec<u8>>> {
         self.db
             .read(move |tx| {
-                tx.prepare_cached("SELECT api FROM programs WHERE program_id = ?1")?
-                    .query_row([program_id.value() as i64], |row| {
-                        Ok(row.get_ref(0)?.as_str()?.as_bytes().to_vec())
-                    })
-                    .optional()
+                tx.prepare_cached(&format!(
+                    "SELECT {} FROM programs WHERE program_id = ?1",
+                    api_column()
+                ))?
+                .query_row([program_id.value() as i64], |row| {
+                    Ok(api_json(row.get_ref(0)?.as_str()?)?.into_owned())
+                })
+                .optional()
             })
             .await
     }
@@ -362,6 +367,27 @@ fn read_programs(
     Ok(programs)
 }
 
+/// Only for measuring (#145, #120): makes the JSON of the web API from `data` on each read,
+/// without the derived column `api`.
+fn no_api() -> bool {
+    static NO_API: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("MIRAKC_EPG_NO_API").is_some());
+    *NO_API
+}
+
+fn api_column() -> &'static str {
+    if no_api() { "data" } else { "api" }
+}
+
+fn api_json(text: &str) -> rusqlite::Result<std::borrow::Cow<'_, [u8]>> {
+    if no_api() {
+        let json = program_json(&parse_program(text)?).map_err(to_sql_error)?;
+        Ok(json.into())
+    } else {
+        Ok(text.as_bytes().into())
+    }
+}
+
 /// The JSON of a program which the web API returns.
 pub(super) fn program_json(program: &EpgProgram) -> serde_json::Result<Vec<u8>> {
     serde_json::to_vec(&MirakurunProgram::from(program.clone()))
@@ -419,7 +445,11 @@ fn write_programs(tx: &Transaction<'_>, schedule: &EpgSchedule) -> rusqlite::Res
                 continue;
             }
         }
-        let api = program_json(program).map_err(to_sql_error)?;
+        let api = if no_api() {
+            Vec::new()
+        } else {
+            program_json(program).map_err(to_sql_error)?
+        };
         let api = String::from_utf8(api).expect("JSON is UTF-8");
         upsert.execute(params![
             program_id,

@@ -41,9 +41,23 @@ impl Worker {
         T: Send + 'static,
     {
         let (result_tx, result_rx) = oneshot::channel();
+        // Only for measuring (#145).  The time to enter the queue is a part of the waiting time.
+        let queued = std::time::Instant::now();
+        let depth = self
+            .sender
+            .as_ref()
+            .map_or(0, |sender| CAPACITY - sender.capacity());
         let job = Box::new(move |conn: &mut Connection| {
+            let started = std::time::Instant::now();
             // The caller may have given up.
             let _ = result_tx.send(f(conn));
+            tracing::trace!(
+                target: "sqlite_queue",
+                wait_us = started.duration_since(queued).as_micros() as u64,
+                run_us = started.elapsed().as_micros() as u64,
+                depth,
+                thread = std::thread::current().name(),
+            );
         });
         self.send(Message::Run(job)).await?;
         result_rx.await.map_err(|_| Error::Closed)?
