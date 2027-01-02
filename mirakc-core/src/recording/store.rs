@@ -28,6 +28,9 @@ use crate::models::ProgramId;
 use crate::sqlite::Database;
 
 pub fn make_database_path(config: &Config) -> Option<PathBuf> {
+    if let (Some(_), Some(cache_dir)) = (crate::sqlite::single_db(), &config.epg.cache_dir) {
+        return Some(cache_dir.join("epg.sqlite3"));
+    }
     config
         .recording
         .basedir
@@ -442,7 +445,14 @@ impl Store {
                     .parent()
                     .map_or(Ok(()), std::fs::create_dir_all)
                     .map_err(crate::sqlite::Error::from)
-                    .and_then(|_| Database::open(&path, &config.sqlite));
+                    .and_then(|_| match crate::sqlite::single_db() {
+                        Some(_) => Database::open_with(
+                            &path,
+                            &config.sqlite,
+                            crate::sqlite::migrate_shared,
+                        ),
+                        None => Database::open(&path, &config.sqlite),
+                    });
                 match result {
                     Ok(db) => {
                         self.state = State::Open(db.clone());

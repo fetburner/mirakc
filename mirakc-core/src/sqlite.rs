@@ -8,6 +8,18 @@
 //! async runtime.
 
 mod schema;
+
+pub(crate) use schema::migrate_shared;
+
+/// `Some("keep")` or `Some("naive")` while the EPG and the recordings share one database file
+/// (issue #149).  `naive` leaves the removal of a database which the EPG cannot read.
+pub(crate) fn single_db() -> Option<&'static str> {
+    match std::env::var("MIRAKC_SINGLE_DB").as_deref() {
+        Ok("keep") => Some("keep"),
+        Ok("naive") => Some("naive"),
+        _ => None,
+    }
+}
 mod worker;
 
 use std::path::Path;

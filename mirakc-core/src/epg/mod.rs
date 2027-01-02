@@ -366,6 +366,12 @@ impl<T> Epg<T> {
         let path = cache_dir.join("epg.sqlite3");
         let service_ids = match self.open_store(&path).await {
             Ok(service_ids) => service_ids,
+            // The recordings are in the same file.
+            Err(err) if crate::sqlite::single_db() == Some("keep") => {
+                tracing::error!(%err, ?path, "The database cannot be read, keep it");
+                self.store = None;
+                Vec::new()
+            }
             Err(err) => {
                 tracing::warn!(%err, ?path, "Remove the database, which cannot be read");
                 self.store = None;

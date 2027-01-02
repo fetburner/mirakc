@@ -54,6 +54,24 @@ CREATE TABLE imports (name TEXT PRIMARY KEY) STRICT;
 ";
 
 /// Creates the tables in a new database, or upgrades an old one.
+// The tables of the recordings in a file which the EPG shares.  `user_version` belongs to the
+// EPG, which is 3 at the newest.
+pub(crate) fn migrate_shared(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version > 3 {
+        return Err(Error::UnsupportedSchema(version));
+    }
+    for schema in [SCHEMA, IMPORTS_SCHEMA] {
+        let schema = schema
+            .replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ")
+            .replace("CREATE INDEX ", "CREATE INDEX IF NOT EXISTS ");
+        tx.execute_batch(&schema)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
