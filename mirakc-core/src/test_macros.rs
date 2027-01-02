@@ -176,6 +176,7 @@ macro_rules! recording_schedule {
             tags: Default::default(),
             failure_reason: None,
             attempts: 0,
+            stopped: false,
         }
     };
     ($state:expr, $program:expr, $service:expr, $options:expr, $tags:expr) => {
@@ -187,6 +188,7 @@ macro_rules! recording_schedule {
             tags: $tags,
             failure_reason: None,
             attempts: 0,
+            stopped: false,
         }
     };
 }

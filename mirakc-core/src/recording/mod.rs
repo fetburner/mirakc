@@ -1477,12 +1477,19 @@ where
     async fn handle(
         &mut self,
         msg: StopRecording,
-        _ctx: &mut Context<Self>,
+        ctx: &mut Context<Self>,
     ) -> <StopRecording as Message>::Reply {
         tracing::debug!(
             msg.name = "StopRecording",
             %msg.program_id,
         );
+        // Saved before stopping, so that a restart in between doesn't resume it.
+        if resume::mode() != resume::Mode::Off {
+            if let Some(schedule) = self.schedules.get_mut(&msg.program_id) {
+                schedule.stopped = true;
+                self.commit_or_retry(ctx).await;
+            }
+        }
         // This function doesn't wait for the recorder to stop completely.
         //
         // Dropping the stop trigger will stop the tuner pipeline and this
@@ -3298,6 +3305,9 @@ pub struct RecordingSchedule {
     // How many times the recording has been started again.
     #[serde(default, skip_serializing_if = "resume::is_zero")]
     pub attempts: u32,
+    // A client has asked to stop the recording, which is not to be resumed then.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
 }
 
 impl RecordingSchedule {
@@ -3315,6 +3325,7 @@ impl RecordingSchedule {
             tags,
             failure_reason: None,
             attempts: 0,
+            stopped: false,
         }
     }
 

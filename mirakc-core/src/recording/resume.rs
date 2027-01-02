@@ -34,6 +34,7 @@ pub(super) fn mode() -> Mode {
 // Whether another attempt is allowed while more than `margin` of the TV program remains.
 pub(super) fn allowed(schedule: &RecordingSchedule, margin: Duration) -> bool {
     mode() != Mode::Off
+        && !schedule.stopped
         && schedule.attempts + 1 < MAX_ATTEMPTS
         && schedule
             .program
