@@ -80,28 +80,18 @@ pub(super) struct SegmentKey {
 #[derive(Clone)]
 pub(super) struct Store {
     db: Database,
-    // Reads many services, which takes long, on its own thread so that the other reads don't have
-    // to wait for it.
-    bulk: Database,
 }
 
 impl Store {
     pub fn open(path: &Path, config: &SqliteConfig) -> Result<Self> {
-        // `cache_size` is the total of all the connections of both.
-        let config = SqliteConfig {
-            cache_size: config.cache_size / 2,
-            ..config.clone()
-        };
-        let db = Database::open_with(path, &config, migrate)?;
-        let bulk = Database::open_with(path, &config, migrate)?;
-        Ok(Store { db, bulk })
+        let db = Database::open_with(path, config, migrate)?;
+        Ok(Store { db })
     }
 
     /// Used while `cache_dir` is not specified or the file cannot be used.
     pub fn open_in_memory(config: &SqliteConfig) -> Result<Self> {
         let db = Database::open_in_memory(config, migrate)?;
-        let bulk = db.clone();
-        Ok(Store { db, bulk })
+        Ok(Store { db })
     }
 
     /// Removes the rows of the services which are not in `service_ids`.
@@ -145,7 +135,7 @@ impl Store {
         &self,
         service_ids: Vec<ServiceId>,
     ) -> Result<Vec<Arc<IndexMap<Eid, EpgProgram>>>> {
-        self.bulk
+        self.db
             .read(move |tx| {
                 service_ids
                     .iter()
@@ -158,24 +148,21 @@ impl Store {
     /// The JSON array of the programs of the services in the order of `service_ids`, which is made
     /// without parsing the programs.
     pub async fn programs_json(&self, service_ids: Vec<ServiceId>) -> Result<Vec<u8>> {
-        let db = if service_ids.len() > 1 {
-            &self.bulk
-        } else {
-            &self.db
-        };
-        db.read(move |tx| {
-            let mut json = JsonArray::new();
-            let mut stmt =
-                tx.prepare_cached("SELECT api FROM programs WHERE service_id = ?1 ORDER BY seq")?;
-            for service_id in service_ids.iter() {
-                let mut rows = stmt.query([service_id.value() as i64])?;
-                while let Some(row) = rows.next()? {
-                    json.push(row.get_ref(0)?.as_str()?.as_bytes());
+        self.db
+            .read(move |tx| {
+                let mut json = JsonArray::new();
+                let mut stmt = tx.prepare_cached(
+                    "SELECT api FROM programs WHERE service_id = ?1 ORDER BY seq",
+                )?;
+                for service_id in service_ids.iter() {
+                    let mut rows = stmt.query([service_id.value() as i64])?;
+                    while let Some(row) = rows.next()? {
+                        json.push(row.get_ref(0)?.as_str()?.as_bytes());
+                    }
                 }
-            }
-            Ok(json.finish())
-        })
-        .await
+                Ok(json.finish())
+            })
+            .await
     }
 
     pub async fn program_json(&self, program_id: ProgramId) -> Result<Option<Vec<u8>>> {

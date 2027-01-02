@@ -3,9 +3,8 @@
 //! [`Database`] is the base on which schedules and records are stored.  See
 //! docs/sqlite-evaluation.md.
 //!
-//! SQLite is a synchronous library.  All the calls are made on two dedicated threads, one of which
-//! holds the only connection that writes, so that neither a slow write nor a checkpoint blocks the
-//! async runtime.
+//! SQLite is a synchronous library.  All the calls are made on a dedicated thread, which holds the
+//! only connection, so that neither a slow write nor a checkpoint blocks the async runtime.
 
 mod schema;
 mod worker;
@@ -67,18 +66,15 @@ impl Pragmas {
     }
 }
 
-/// A handle of a database.  Clones share the same connections.
+/// A handle of a database.  Clones share the same connection.
 #[derive(Clone)]
 pub struct Database {
     inner: Arc<Inner>,
 }
 
 struct Inner {
-    // Fields are dropped in this order.  The writer is closed last, so that it can checkpoint.
-    reader: Arc<Worker>,
-    writer: Arc<Worker>,
-    writer_pragmas: Pragmas,
-    reader_pragmas: Pragmas,
+    worker: Worker,
+    pragmas: Pragmas,
 }
 
 impl Database {
@@ -96,23 +92,14 @@ impl Database {
         config: &SqliteConfig,
         migrate: fn(&mut Connection) -> Result<()>,
     ) -> Result<Self> {
-        // The page cache is shared out between the writer and the reader.
-        let cache_kib = (config.cache_size / 2 / 1024).max(1) as i64;
+        let mut conn = Connection::open(path)?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        set_journal_mode(&conn, config.journal_mode)?;
+        set_connection_pragmas(&conn, config)?;
+        migrate(&mut conn)?;
 
-        let mut writer = Connection::open(path)?;
-        writer.busy_timeout(BUSY_TIMEOUT)?;
-        set_journal_mode(&writer, config.journal_mode)?;
-        set_connection_pragmas(&writer, config, cache_kib)?;
-        migrate(&mut writer)?;
-
-        let reader = Connection::open(path)?;
-        reader.busy_timeout(BUSY_TIMEOUT)?;
-        set_connection_pragmas(&reader, config, cache_kib)?;
-        reader.pragma_update(None, "query_only", true)?;
-
-        let writer_pragmas = Pragmas::query(&writer)?;
-        let reader_pragmas = Pragmas::query(&reader)?;
-        tracing::info!(?path, ?writer_pragmas, ?reader_pragmas, "Opened a database");
+        let pragmas = Pragmas::query(&conn)?;
+        tracing::info!(?path, ?pragmas, "Opened a database");
         if !is_durable(config) {
             tracing::warn!(
                 ?path,
@@ -122,41 +109,31 @@ impl Database {
 
         Ok(Database {
             inner: Arc::new(Inner {
-                reader: Arc::new(Worker::spawn("sqlite-reader", reader)?),
-                writer: Arc::new(Worker::spawn("sqlite-writer", writer)?),
-                writer_pragmas,
-                reader_pragmas,
+                worker: Worker::spawn("sqlite", conn)?,
+                pragmas,
             }),
         })
     }
 
-    /// Creates a database in memory, which has only one connection.
+    /// Creates a database in memory.
     pub(crate) fn open_in_memory(
         config: &SqliteConfig,
         migrate: fn(&mut Connection) -> Result<()>,
     ) -> Result<Self> {
-        let cache_kib = (config.cache_size / 1024).max(1) as i64;
         let mut conn = Connection::open_in_memory()?;
-        set_connection_pragmas(&conn, config, cache_kib)?;
+        set_connection_pragmas(&conn, config)?;
         migrate(&mut conn)?;
         let pragmas = Pragmas::query(&conn)?;
-        let worker = Arc::new(Worker::spawn("sqlite-memory", conn)?);
         Ok(Database {
             inner: Arc::new(Inner {
-                reader: worker.clone(),
-                writer: worker,
-                writer_pragmas: pragmas.clone(),
-                reader_pragmas: pragmas,
+                worker: Worker::spawn("sqlite-memory", conn)?,
+                pragmas,
             }),
         })
     }
 
-    pub fn writer_pragmas(&self) -> &Pragmas {
-        &self.inner.writer_pragmas
-    }
-
-    pub fn reader_pragmas(&self) -> &Pragmas {
-        &self.inner.reader_pragmas
+    pub fn pragmas(&self) -> &Pragmas {
+        &self.inner.pragmas
     }
 
     /// Runs `f` in a transaction.  `Ok` is returned only after the transaction has been committed.
@@ -169,7 +146,7 @@ impl Database {
         T: Send + 'static,
     {
         self.inner
-            .writer
+            .worker
             .run(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let value = f(&tx)?;
@@ -184,15 +161,15 @@ impl Database {
             .await
     }
 
-    /// Runs `f` on a consistent snapshot of the committed data.  It does not wait for writes in
-    /// the WAL mode.
+    /// Runs `f` on a consistent snapshot of the committed data.  It waits for the jobs which have
+    /// been accepted before.  What `f` writes is rolled back.
     pub async fn read<T, F>(&self, f: F) -> Result<T>
     where
         F: FnOnce(&Transaction<'_>) -> rusqlite::Result<T> + Send + 'static,
         T: Send + 'static,
     {
         self.inner
-            .reader
+            .worker
             .run(move |conn| {
                 let tx = conn.transaction()?;
                 Ok(f(&tx)?)
@@ -203,8 +180,7 @@ impl Database {
     /// Closes the database after the jobs which have been accepted are done.  Jobs sent after
     /// this fail with [`Error::Closed`].
     pub async fn close(&self) {
-        self.inner.reader.shutdown().await;
-        self.inner.writer.shutdown().await;
+        self.inner.worker.shutdown().await;
     }
 }
 
@@ -233,11 +209,8 @@ fn set_journal_mode(conn: &Connection, mode: SqliteJournalMode) -> Result<()> {
     }
 }
 
-fn set_connection_pragmas(
-    conn: &Connection,
-    config: &SqliteConfig,
-    cache_kib: i64,
-) -> rusqlite::Result<()> {
+fn set_connection_pragmas(conn: &Connection, config: &SqliteConfig) -> rusqlite::Result<()> {
+    let cache_kib = (config.cache_size / 1024).max(1) as i64;
     let synchronous = match config.synchronous {
         SqliteSynchronous::Normal => "NORMAL",
         SqliteSynchronous::Full => "FULL",
@@ -323,8 +296,8 @@ mod tests {
         assert_matches!(result, Err(Error::Sqlite(_)));
         assert_eq!(db.read(|tx| count_records(tx)).await.unwrap(), 0);
 
-        let result = db.read(|tx| insert_record(tx, "1")).await;
-        assert_matches!(result, Err(Error::Sqlite(_)), "the reader must not write");
+        db.read(|tx| insert_record(tx, "1")).await.unwrap();
+        assert_eq!(db.read(|tx| count_records(tx)).await.unwrap(), 0);
     }
 
     #[test(tokio::test)]
@@ -364,9 +337,6 @@ mod tests {
         let (started, release, write) = blocked_write(&db);
         started.await.unwrap();
 
-        // Reads don't wait for the write either.
-        assert_eq!(db.read(|tx| count_records(tx)).await.unwrap(), 0);
-
         release.send(()).unwrap();
         write.await.unwrap().unwrap();
         assert_eq!(db.read(|tx| count_records(tx)).await.unwrap(), 1);
@@ -390,7 +360,7 @@ mod tests {
                     .await
             }));
         }
-        while db.inner.writer.queued() < NUM_WRITES {
+        while db.inner.worker.queued() < NUM_WRITES {
             tokio::task::yield_now().await;
         }
 
@@ -456,11 +426,10 @@ mod tests {
             let expected = Pragmas {
                 journal_mode: expected.0.to_string(),
                 synchronous: expected.1,
-                cache_size: -4096,
+                cache_size: -8192,
                 mmap_size: 64 * 1024 * 1024,
             };
-            assert_eq!(db.writer_pragmas(), &expected);
-            assert_eq!(db.reader_pragmas(), &expected);
+            assert_eq!(db.pragmas(), &expected);
             db.close().await;
         }
     }
