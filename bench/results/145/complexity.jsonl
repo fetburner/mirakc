@@ -1,0 +1,8 @@
+{"version": "four", "file": "sqlite.rs", "sloc": 287.0, "ploc": 216.0, "functions": 26, "cognitive": 8.0, "branches": 51.0}
+{"version": "four", "file": "sqlite/worker.rs", "sloc": 100.0, "ploc": 78.0, "functions": 13, "cognitive": 5.0, "branches": 12.0}
+{"version": "four", "file": "epg/store.rs", "sloc": 470.0, "ploc": 380.0, "functions": 49, "cognitive": 9.0, "branches": 97.0}
+{"version": "four", "file": "total", "sloc": 857.0, "ploc": 674.0, "functions": 88, "cognitive": 22.0, "branches": 160.0}
+{"version": "one", "file": "sqlite.rs", "sloc": 260.0, "ploc": 195.0, "functions": 25, "cognitive": 8.0, "branches": 45.0}
+{"version": "one", "file": "sqlite/worker.rs", "sloc": 100.0, "ploc": 78.0, "functions": 13, "cognitive": 5.0, "branches": 12.0}
+{"version": "one", "file": "epg/store.rs", "sloc": 457.0, "ploc": 370.0, "functions": 49, "cognitive": 9.0, "branches": 95.0}
+{"version": "one", "file": "total", "sloc": 817.0, "ploc": 643.0, "functions": 87, "cognitive": 22.0, "branches": 152.0}
