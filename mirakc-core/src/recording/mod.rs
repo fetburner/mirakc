@@ -1,5 +1,6 @@
 mod content_source;
 mod import;
+mod resume;
 mod sha256;
 mod store;
 
@@ -108,6 +109,9 @@ pub struct RecordingManager<T, E, O> {
     save_retry_token: Option<CancellationToken>,
     // Records which have not been saved.
     unsaved_records: IndexMap<RecordId, UnsavedRecord>,
+    // For resuming interrupted recordings.  See `resume`.
+    resumable: HashMap<ProgramId, Record>,
+    retry_at: HashMap<ProgramId, DateTime<Jst>>,
     // Events about changes which may not have been saved.  They are sent after everything is saved,
     // so that clients never see what a restart would lose.  See `commit()`.
     pending_events: Vec<PendingEvent>,
@@ -142,6 +146,8 @@ impl<T, E, O> RecordingManager<T, E, O> {
             recorders: Default::default(),
             timer_token: None,
             save_retry_token: None,
+            resumable: HashMap::new(),
+            retry_at: HashMap::new(),
             unsaved_records: Default::default(),
             pending_events: Default::default(),
             listed_services: Default::default(),
@@ -324,6 +330,13 @@ impl<T, E, O> RecordingManager<T, E, O> {
             );
             schedule.state = state;
             schedule.failure_reason = reason;
+            if matches!(
+                schedule.failure_reason,
+                Some(RecordingFailureReason::Interrupted)
+            ) && resume::allowed(&schedule, Duration::zero())
+            {
+                self.prepare_resume(&mut schedule).await;
+            }
             if schedule.is_done() {
                 self.history.push(schedule);
             } else {
@@ -331,6 +344,30 @@ impl<T, E, O> RecordingManager<T, E, O> {
             }
         }
         self.commit_or_retry(ctx).await;
+    }
+
+    // Makes the schedule of an interrupted recording ready to start again.
+    async fn prepare_resume(&mut self, schedule: &mut RecordingSchedule) {
+        let program_id = schedule.program.id;
+        tracing::warn!(schedule.program.id = %program_id, "Resume the recording");
+        if resume::mode() == resume::Mode::Append && self.config.recording.is_records_api_enabled()
+        {
+            let record = match self.store.latest_record(&self.config, program_id).await {
+                Ok(Some(data)) => serde_json::from_str::<Record>(&data).ok(),
+                _ => None,
+            };
+            if let Some(record) = record {
+                // The one which has not been saved is newer than the one in the database.
+                let record = match self.unsaved_records.get(&record.id) {
+                    Some(unsaved) => unsaved.record.clone(),
+                    None => record,
+                };
+                self.resumable.insert(program_id, record);
+            }
+        }
+        schedule.state = RecordingScheduleState::Scheduled;
+        schedule.failure_reason = None;
+        schedule.attempts += 1;
     }
 
     async fn recover_interrupted_records(&mut self) {
@@ -400,9 +437,14 @@ impl<T, E, O> RecordingManager<T, E, O> {
             .values()
             .filter(|schedule| schedule.is_ready_for_recording());
         for schedule in schedules {
+            let mut start_at = schedule.program.start_at.unwrap();
+            if let Some(&retry_at) = self.retry_at.get(&schedule.program.id) {
+                // The queue is processed `PREP_SECS` before `start_at`.
+                start_at = start_at.max(retry_at + Duration::try_seconds(PREP_SECS).unwrap());
+            }
             self.queue.push(QueueItem {
                 program_id: schedule.program.id,
-                start_at: schedule.program.start_at.unwrap(),
+                start_at,
                 priority: schedule.options.priority,
             });
         }
@@ -952,6 +994,8 @@ impl<T, E, O> RecordingManager<T, E, O> {
         // We don't check the start and end times of the TV program here and
         // simply add a schedule for it.  Additional checks will be performed
         // in later stages.
+        self.resumable.remove(&program_id);
+        self.retry_at.remove(&program_id);
         self.schedules.insert(program_id, schedule);
         tracing::info!(
             schedule.program.id = %program_id,
@@ -1757,10 +1801,23 @@ where
         builder.add_post_filters(&self.config.post_filters, &schedule.options.post_filters)?;
         let (filters, content_type, _) = builder.build();
 
-        let now = Jst::now();
+        // The same record and content file are used again in the `append` mode.
+        let resumed = self.resumable.get(&program_id);
+        let append = resumed.is_some();
+        let now = resumed.map_or_else(Jst::now, |record| record.recording_start_time);
         let record_id = RecordId::from((now, program_id));
 
-        let content_path = make_content_path_from_schedule(&self.config, &record_id, schedule);
+        let content_path = match resumed.and_then(|r| make_content_path(&self.config, r)) {
+            Some(content_path) => content_path,
+            None => {
+                let path = make_content_path_from_schedule(&self.config, &record_id, schedule);
+                match resume::mode() {
+                    resume::Mode::Off => path,
+                    // Never truncate what an earlier attempt has recorded.
+                    _ => resume::unused_path(path),
+                }
+            }
+        };
         // We assumed that schedule.content_path has already been normalized.
         if let Some(dir) = content_path.parent() {
             // Create missing directories if they don't exist.
@@ -1807,7 +1864,7 @@ where
         // Inner future in order to capture the result in an outer future.
         let inner_fut = {
             let content_path = content_path.clone();
-            async move { write_content(output, &content_path, progress_tx).await }
+            async move { write_content(output, &content_path, append, progress_tx).await }
         };
         // Outer future emits messages to observers.
         let fut = {
@@ -1842,7 +1899,10 @@ where
 
         // Spawn the following task after the recorder is inserted so that
         // actors receiving RecordingStarted messages can access the recorder.
-        ctx.spawn_task(fut);
+        let mut fut = Some(fut);
+        if resume::mode() == resume::Mode::Off {
+            ctx.spawn_task(fut.take().unwrap());
+        }
 
         if self.config.recording.is_records_api_enabled() {
             let schedule = self.schedules.get(&program_id).unwrap();
@@ -1850,6 +1910,17 @@ where
             let record = Record::new(record_id, now, schedule, content_path, content_type);
             tracing::info!(record.id = %record.id, "Creating record...");
             self.save_record(record);
+        }
+        self.resumable.remove(&program_id);
+        self.retry_at.remove(&program_id);
+
+        if resume::mode() != resume::Mode::Off {
+            // Save the intent before the content file is created, so that a restart knows that
+            // this recording has started.  Recording has priority over a failure of the saving.
+            let _ = self.save().await;
+        }
+        if let Some(fut) = fut {
+            ctx.spawn_task(fut);
         }
 
         Ok(())
@@ -2464,6 +2535,10 @@ where
         if changed || !self.pending_events.is_empty() {
             self.commit_or_retry(ctx).await;
         }
+        if self.retry_at.contains_key(&msg.program_id) {
+            self.rebuild_queue();
+            self.set_timer(ctx);
+        }
     }
 }
 
@@ -2500,6 +2575,8 @@ impl<T, E, O> RecordingManager<T, E, O> {
             return changed;
         }
         let io_failure = recorder.failure.take();
+        // Nobody has asked to stop it.  An I/O error takes the stop trigger.
+        let interrupted = recorder.stop_trigger.is_some() || io_failure.is_some();
 
         // Manually drop the stop trigger so that we get the exit code
         // from the program-filter without killing its process.
@@ -2558,7 +2635,50 @@ impl<T, E, O> RecordingManager<T, E, O> {
         // Don't move the schedule from `schedules` to `history` at this point.
         // The schedule may be used in `update_record()`.
 
+        let mut retry = false;
+        if resume::mode() != resume::Mode::Off && done {
+            let margin = Duration::try_seconds(resume::END_MARGIN_SECS).unwrap();
+            if let Some(schedule) = self.schedules.get_mut(&program_id) {
+                retry = interrupted && resume::allowed(schedule, margin);
+                // A recording which has a gap is not a success.
+                let partial = retry || schedule.attempts > 0;
+                if partial && schedule.state == RecordingScheduleState::Finished {
+                    schedule.state = RecordingScheduleState::Failed;
+                    schedule.failure_reason = Some(RecordingFailureReason::Interrupted);
+                    self.pending_events.push(PendingEvent::Failed(
+                        program_id,
+                        RecordingFailureReason::Interrupted,
+                    ));
+                }
+            }
+        }
+
         self.update_record(program_id).await;
+
+        if retry {
+            done = false;
+            let record_id = self
+                .recorders
+                .get(&program_id)
+                .map(|recorder| RecordId::from((recorder.started_at, program_id)));
+            let record = record_id.and_then(|id| self.unsaved_records.get(&id));
+            if let (resume::Mode::Append, Some(unsaved)) = (resume::mode(), record) {
+                self.resumable.insert(program_id, unsaved.record.clone());
+            }
+            if let Some(schedule) = self.schedules.get_mut(&program_id) {
+                schedule.state = RecordingScheduleState::Scheduled;
+                schedule.failure_reason = None;
+                schedule.attempts += 1;
+                let delay = resume::retry_delay(schedule.attempts);
+                tracing::warn!(
+                    schedule.program.id = %program_id,
+                    schedule.attempts,
+                    ?delay,
+                    "Retry the recording",
+                );
+                self.retry_at.insert(program_id, Jst::now() + delay);
+            }
+        }
 
         // Unlike the schedule, the recorder should be removed after the
         // recording stopped.
@@ -2748,6 +2868,10 @@ where
         debug_assert!(self.config.recording.is_records_api_enabled());
         match self.load_record(&msg.record_id).await {
             Ok(mut record) => {
+                // A resumed recording is appending to the file which was hashed.
+                if !record.is_done() {
+                    return;
+                }
                 record.content_sha256 = Some(msg.content_sha256.clone());
                 match self.store.update_record(&self.config, &record).await {
                     Ok(true) => {
@@ -3171,6 +3295,9 @@ pub struct RecordingSchedule {
         skip_serializing_if = "Option::is_none"
     )]
     pub failure_reason: Option<RecordingFailureReason>,
+    // How many times the recording has been started again.
+    #[serde(default, skip_serializing_if = "resume::is_zero")]
+    pub attempts: u32,
 }
 
 impl RecordingSchedule {
@@ -3187,6 +3314,7 @@ impl RecordingSchedule {
             options,
             tags,
             failure_reason: None,
+            attempts: 0,
         }
     }
 

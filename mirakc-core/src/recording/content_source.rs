@@ -58,12 +58,21 @@ where
 pub async fn write_content<R>(
     mut output: R,
     content_path: &Path,
+    append: bool,
     progress: watch::Sender<bool>,
 ) -> std::io::Result<u64>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
-    let file = tokio::fs::File::create(content_path).await?;
+    let file = if append {
+        tokio::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(content_path)
+            .await?
+    } else {
+        tokio::fs::File::create(content_path).await?
+    };
     // The followers are woken each time the buffer is written to the file, so the buffer is as
     // large as the chunks they read rather than the default 8 KiB.
     let mut writer = BufWriter::with_capacity(

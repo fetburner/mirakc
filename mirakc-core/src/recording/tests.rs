@@ -638,6 +638,66 @@ async fn test_recover_interrupted_recordings() {
     assert_eq!(manager.history.len(), 3);
 }
 
+// Only an interrupted recording of a TV program which is still on the air is resumed, and not
+// forever.
+#[test(tokio::test)]
+async fn test_resume_interrupted_recordings() {
+    // Each test runs in its own process.
+    // SAFETY: nothing else runs in this process yet.
+    unsafe { std::env::set_var("MIRAKC_RESUME", "segment") };
+    let now = Jst::now();
+
+    let temp_dir = TempDir::new().unwrap();
+    let config = config_for_test(temp_dir.path());
+
+    let mut manager = recording_manager!(config.clone());
+    // On the air, ended, and out of attempts.
+    for (eid, ago, attempts) in [(1, 10, 0), (2, 120, 0), (3, 10, 2)] {
+        let start_time = now - Duration::try_minutes(ago).unwrap();
+        let mut schedule = recording_schedule!(
+            RecordingScheduleState::Recording,
+            program!((0, 1, eid), start_time, "1h"),
+            service!((0, 1), "sv", channel_gr!("ch", "ch")),
+            recording_options!(format!("{eid}.m2ts"), 0)
+        );
+        schedule.attempts = attempts;
+        manager.add_schedule(schedule).unwrap();
+    }
+    manager.save().await.unwrap();
+
+    let system = System::new();
+    let manager = system.spawn_actor(recording_manager!(config.clone())).await;
+
+    let schedules = manager.call(QueryRecordingSchedules).await.unwrap();
+    let resumed = schedules
+        .iter()
+        .find(|s| s.program.id == (0, 1, 1).into())
+        .unwrap();
+    assert_eq!(resumed.attempts, 1);
+
+    let history = manager.call(QueryRecordingHistory).await.unwrap();
+    for eid in [2, 3] {
+        let schedule = history
+            .iter()
+            .find(|s| s.program.id == (0, 1, eid).into())
+            .unwrap();
+        assert_matches!(
+            schedule.failure_reason,
+            Some(RecordingFailureReason::Interrupted)
+        );
+    }
+}
+
+#[test]
+fn test_unused_path() {
+    let temp_dir = TempDir::new().unwrap();
+    let path = temp_dir.path().join("a.m2ts");
+    assert_eq!(resume::unused_path(path.clone()), path);
+    std::fs::write(&path, b"x").unwrap();
+    std::fs::write(temp_dir.path().join("a.1.m2ts"), b"x").unwrap();
+    assert_eq!(resume::unused_path(path), temp_dir.path().join("a.2.m2ts"));
+}
+
 // A record is left as `recording` if it cannot be saved.
 #[test(tokio::test)]
 async fn test_remove_recording_record_without_recorder() {
@@ -2290,7 +2350,7 @@ async fn test_content_stream_follows_write_content() {
     let (mut input, output) = tokio::io::duplex(4096);
     let recorder = {
         let path = path.clone();
-        tokio::spawn(async move { write_content(output, &path, progress_tx).await })
+        tokio::spawn(async move { write_content(output, &path, false, progress_tx).await })
     };
 
     let file = tokio::fs::File::open(&path).await.unwrap();
