@@ -350,8 +350,7 @@ impl<T, E, O> RecordingManager<T, E, O> {
     async fn prepare_resume(&mut self, schedule: &mut RecordingSchedule) {
         let program_id = schedule.program.id;
         tracing::warn!(schedule.program.id = %program_id, "Resume the recording");
-        if resume::mode() == resume::Mode::Append && self.config.recording.is_records_api_enabled()
-        {
+        if self.config.recording.is_records_api_enabled() {
             let record = match self.store.latest_record(&self.config, program_id).await {
                 Ok(Some(data)) => serde_json::from_str::<Record>(&data).ok(),
                 _ => None,
@@ -362,12 +361,22 @@ impl<T, E, O> RecordingManager<T, E, O> {
                     Some(unsaved) => unsaved.record.clone(),
                     None => record,
                 };
-                self.resumable.insert(program_id, record);
+                self.reuse_record(program_id, record);
             }
         }
         schedule.state = RecordingScheduleState::Scheduled;
         schedule.failure_reason = None;
         schedule.attempts += 1;
+    }
+
+    // The next attempt continues this record in the `append` mode.  One without any content is
+    // used again in either mode, because a new one would have the same content file.
+    fn reuse_record(&mut self, program_id: ProgramId, record: Record) {
+        if resume::mode() == resume::Mode::Append
+            || content_size(&self.config, &record).unwrap_or(0) == 0
+        {
+            self.resumable.insert(program_id, record);
+        }
     }
 
     async fn recover_interrupted_records(&mut self) {
@@ -2669,8 +2678,9 @@ impl<T, E, O> RecordingManager<T, E, O> {
                 .get(&program_id)
                 .map(|recorder| RecordId::from((recorder.started_at, program_id)));
             let record = record_id.and_then(|id| self.unsaved_records.get(&id));
-            if let (resume::Mode::Append, Some(unsaved)) = (resume::mode(), record) {
-                self.resumable.insert(program_id, unsaved.record.clone());
+            if let Some(unsaved) = record {
+                let record = unsaved.record.clone();
+                self.reuse_record(program_id, record);
             }
             if let Some(schedule) = self.schedules.get_mut(&program_id) {
                 schedule.state = RecordingScheduleState::Scheduled;
