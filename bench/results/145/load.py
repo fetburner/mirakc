@@ -64,10 +64,16 @@ class Pool:
                 while size := int(await reader.readuntil(b"\r\n"), 16):
                     await reader.readexactly(size + 2)
                 await reader.readexactly(2)
+            else:
+                await reader.read()
         except BaseException:
             writer.close()
             raise
-        self.idle.append(conn)
+        # mirakc closes the connection after each response.
+        if b"connection: close" in headers:
+            writer.close()
+        else:
+            self.idle.append(conn)
         return status
 
 
