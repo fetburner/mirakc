@@ -1,0 +1,34 @@
+{"scenario": "removed", "config": "pr138", "step": "before", "programs": 17045, "digest": "cd478b4357dc", "schedules": 95, "removed_from_epg": 0}
+{"scenario": "removed", "config": "pr138", "step": "collected", "programs": 17044, "digest": "8f73eb03c289", "schedules": 94, "removed_from_epg": 1, "moved_hours": null}
+{"scenario": "removed", "config": "new", "step": "before", "programs": 17045, "digest": "cd478b4357dc", "schedules": 95, "removed_from_epg": 0}
+{"scenario": "removed", "config": "new", "step": "collected", "programs": 17044, "digest": "8f73eb03c289", "schedules": 94, "removed_from_epg": 1, "moved_hours": null}
+{"scenario": "moved", "config": "pr138", "step": "before", "programs": 17045, "digest": "cd478b4357dc", "schedules": 95, "removed_from_epg": 0}
+{"scenario": "moved", "config": "pr138", "step": "collected", "programs": 17045, "digest": "bd5dce9e0231", "schedules": 95, "removed_from_epg": 0, "moved_hours": 6.0}
+{"scenario": "moved", "config": "new", "step": "before", "programs": 17045, "digest": "cd478b4357dc", "schedules": 95, "removed_from_epg": 0}
+{"scenario": "moved", "config": "new", "step": "collected", "programs": 17045, "digest": "bd5dce9e0231", "schedules": 95, "removed_from_epg": 0, "moved_hours": 6.0}
+{"scenario": "moved_unobserved", "config": "pr138", "step": "before", "programs": 17045, "digest": "cd478b4357dc", "schedules": 95, "removed_from_epg": 0}
+{"scenario": "moved_unobserved", "config": "pr138", "step": "collected", "programs": 17044, "digest": "8f73eb03c289", "schedules": 94, "removed_from_epg": 1, "moved_hours": null}
+{"scenario": "moved_unobserved", "config": "pr138", "step": "recovered", "programs": 17045, "digest": "bd5dce9e0231", "schedules": 94, "removed_from_epg": 1, "moved_hours": null}
+{"scenario": "moved_unobserved", "config": "new", "step": "before", "programs": 17045, "digest": "cd478b4357dc", "schedules": 95, "removed_from_epg": 0}
+{"scenario": "moved_unobserved", "config": "new", "step": "collected", "programs": 17044, "digest": "8f73eb03c289", "schedules": 95, "removed_from_epg": 0, "moved_hours": 0.0}
+{"scenario": "moved_unobserved", "config": "new", "step": "recovered", "programs": 17045, "digest": "bd5dce9e0231", "schedules": 95, "removed_from_epg": 0, "moved_hours": 6.0}
+{"scenario": "mixed_versions", "config": "pr138", "step": "before", "programs": 17045, "digest": "cd478b4357dc", "schedules": 95, "removed_from_epg": 0}
+{"scenario": "mixed_versions", "config": "pr138", "step": "collected", "programs": 17044, "digest": "b61553c24cd0", "schedules": 94, "removed_from_epg": 1, "moved_hours": null}
+{"scenario": "mixed_versions", "config": "new", "step": "before", "programs": 17045, "digest": "cd478b4357dc", "schedules": 95, "removed_from_epg": 0}
+{"scenario": "mixed_versions", "config": "new", "step": "collected", "programs": 17044, "digest": "b61553c24cd0", "schedules": 95, "removed_from_epg": 0, "moved_hours": 0.0}
+{"scenario": "restart_unobserved", "config": "pr138", "step": "before", "programs": 17045, "digest": "cd478b4357dc", "schedules": 95, "removed_from_epg": 0}
+{"scenario": "restart_unobserved", "config": "pr138", "step": "collected", "programs": 17044, "digest": "b61553c24cd0", "schedules": 94, "removed_from_epg": 1, "moved_hours": null}
+{"scenario": "restart_unobserved", "config": "pr138", "step": "restarted", "programs": 17044, "digest": "b61553c24cd0", "schedules": 94, "removed_from_epg": 1, "moved_hours": null}
+{"scenario": "restart_unobserved", "config": "pr138", "step": "collected_again", "programs": 17044, "digest": "b61553c24cd0", "schedules": 94, "removed_from_epg": 1, "moved_hours": null}
+{"scenario": "restart_unobserved", "config": "pr138", "step": "recovered", "programs": 17045, "digest": "1e90adec8cd0", "schedules": 94, "removed_from_epg": 1, "moved_hours": null}
+{"scenario": "restart_unobserved", "config": "new", "step": "before", "programs": 17045, "digest": "cd478b4357dc", "schedules": 95, "removed_from_epg": 0}
+{"scenario": "restart_unobserved", "config": "new", "step": "collected", "programs": 17044, "digest": "b61553c24cd0", "schedules": 95, "removed_from_epg": 0, "moved_hours": 0.0}
+{"scenario": "restart_unobserved", "config": "new", "step": "restarted", "programs": 17044, "digest": "b61553c24cd0", "schedules": 95, "removed_from_epg": 0, "moved_hours": 0.0}
+{"scenario": "restart_unobserved", "config": "new", "step": "collected_again", "programs": 17044, "digest": "b61553c24cd0", "schedules": 95, "removed_from_epg": 0, "moved_hours": 0.0}
+{"scenario": "restart_unobserved", "config": "new", "step": "recovered", "programs": 17045, "digest": "1e90adec8cd0", "schedules": 95, "removed_from_epg": 0, "moved_hours": 6.0}
+{"scenario": "restart_removed", "config": "pr138", "step": "before", "programs": 17045, "digest": "cd478b4357dc", "schedules": 95, "removed_from_epg": 0}
+{"scenario": "restart_removed", "config": "pr138", "step": "restarted", "programs": 17045, "digest": "cd478b4357dc", "schedules": 95, "removed_from_epg": 0, "moved_hours": 0.0}
+{"scenario": "restart_removed", "config": "pr138", "step": "collected", "programs": 17044, "digest": "b61553c24cd0", "schedules": 94, "removed_from_epg": 1, "moved_hours": null}
+{"scenario": "restart_removed", "config": "new", "step": "before", "programs": 17045, "digest": "cd478b4357dc", "schedules": 95, "removed_from_epg": 0}
+{"scenario": "restart_removed", "config": "new", "step": "restarted", "programs": 17045, "digest": "cd478b4357dc", "schedules": 95, "removed_from_epg": 0, "moved_hours": 0.0}
+{"scenario": "restart_removed", "config": "new", "step": "collected", "programs": 17044, "digest": "b61553c24cd0", "schedules": 94, "removed_from_epg": 1, "moved_hours": null}
