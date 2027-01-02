@@ -1,0 +1,437 @@
+diff --git a/mirakc-core/src/epg/store.rs b/mirakc-core/src/epg/store.rs
+index c466444e..95c96dd3 100644
+--- a/mirakc-core/src/epg/store.rs
++++ b/mirakc-core/src/epg/store.rs
+@@ -468,3 +468,432 @@ impl Store {
+             .await
+     }
+ }
++
++// Measures the ways to save the programs for #136 and #92.  It's added only while it's measured.
++//
++//     EPG_DB=<database made by D3> cargo test --release -p mirakc-core bench_import -- \
++//         --ignored --nocapture
++#[cfg(test)]
++mod bench {
++    use std::alloc::GlobalAlloc;
++    use std::alloc::Layout;
++    use std::alloc::System;
++    use std::sync::atomic::AtomicUsize;
++    use std::sync::atomic::Ordering::SeqCst;
++    use std::time::Instant;
++
++    use super::*;
++
++    struct Counting;
++
++    static CURRENT: AtomicUsize = AtomicUsize::new(0);
++    static PEAK: AtomicUsize = AtomicUsize::new(0);
++
++    unsafe impl GlobalAlloc for Counting {
++        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
++            let current = CURRENT.fetch_add(layout.size(), SeqCst) + layout.size();
++            PEAK.fetch_max(current, SeqCst);
++            unsafe { System.alloc(layout) }
++        }
++
++        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
++            CURRENT.fetch_sub(layout.size(), SeqCst);
++            unsafe { System.dealloc(ptr, layout) }
++        }
++    }
++
++    #[global_allocator]
++    static ALLOCATOR: Counting = Counting;
++
++    // #92: SQLite finds what has changed.
++    fn upsert(tx: &Transaction<'_>, schedule: &EpgSchedule) -> rusqlite::Result<()> {
++        let mut upsert = tx.prepare_cached(
++            "INSERT INTO programs (program_id, service_id, seq, data, api) \
++             VALUES (?1, ?2, ?3, ?4, '') \
++             ON CONFLICT DO UPDATE SET seq = excluded.seq, data = excluded.data \
++             WHERE seq != excluded.seq OR data != excluded.data",
++        )?;
++        let mut set_api =
++            tx.prepare_cached("UPDATE programs SET api = ?2 WHERE program_id = ?1")?;
++        let mut ids = vec![];
++        for (seq, program) in schedule.programs.values().enumerate() {
++            let program_id = program.id.value() as i64;
++            let data = serde_json::to_string(program).map_err(to_sql_error)?;
++            let written = upsert.execute(params![
++                program_id,
++                schedule.service_id.value() as i64,
++                seq as i64,
++                data,
++            ])?;
++            if written > 0 {
++                let api = program_json(program).map_err(to_sql_error)?;
++                let api = String::from_utf8(api).expect("JSON is UTF-8");
++                set_api.execute(params![program_id, api])?;
++            }
++            ids.push(program_id);
++        }
++        let ids = serde_json::to_string(&ids).map_err(to_sql_error)?;
++        tx.prepare_cached(
++            "DELETE FROM programs WHERE service_id = ?1 \
++             AND program_id NOT IN (SELECT value FROM json_each(?2))",
++        )?
++        .execute(params![schedule.service_id.value() as i64, ids])?;
++        Ok(())
++    }
++
++    fn replace(tx: &Transaction<'_>, schedule: &EpgSchedule) -> rusqlite::Result<()> {
++        tx.prepare_cached("DELETE FROM programs WHERE service_id = ?1")?
++            .execute([schedule.service_id.value() as i64])?;
++        let mut insert = tx.prepare_cached(
++            "INSERT INTO programs (program_id, service_id, seq, data, api) \
++             VALUES (?1, ?2, ?3, ?4, ?5)",
++        )?;
++        for (seq, program) in schedule.programs.values().enumerate() {
++            let data = serde_json::to_string(program).map_err(to_sql_error)?;
++            let api = program_json(program).map_err(to_sql_error)?;
++            insert.execute(params![
++                program.id.value() as i64,
++                schedule.service_id.value() as i64,
++                seq as i64,
++                data,
++                String::from_utf8(api).expect("JSON is UTF-8"),
++            ])?;
++        }
++        Ok(())
++    }
++
++    fn staging(tx: &Transaction<'_>, schedule: &EpgSchedule) -> rusqlite::Result<()> {
++        tx.execute_batch(
++            "CREATE TEMP TABLE IF NOT EXISTS staged \
++             (program_id INTEGER PRIMARY KEY, seq INTEGER NOT NULL, data TEXT NOT NULL) STRICT; \
++             DELETE FROM staged;",
++        )?;
++        let mut insert = tx.prepare_cached("INSERT INTO staged VALUES (?1, ?2, ?3)")?;
++        let mut programs = HashMap::new();
++        for (seq, program) in schedule.programs.values().enumerate() {
++            let data = serde_json::to_string(program).map_err(to_sql_error)?;
++            insert.execute(params![program.id.value() as i64, seq as i64, data])?;
++            programs.insert(program.id.value() as i64, program);
++        }
++        let changed = tx
++            .prepare_cached(
++                "SELECT s.program_id FROM staged s LEFT JOIN programs p USING (program_id) \
++                 WHERE p.program_id IS NULL OR p.seq != s.seq OR p.data != s.data",
++            )?
++            .query_map([], |row| row.get(0))?
++            .collect::<rusqlite::Result<Vec<i64>>>()?;
++        let mut write = tx.prepare_cached(
++            "INSERT INTO programs (program_id, service_id, seq, data, api) \
++             SELECT program_id, ?2, seq, data, ?3 FROM staged WHERE program_id = ?1 \
++             ON CONFLICT DO UPDATE SET seq = excluded.seq, data = excluded.data, api = excluded.api",
++        )?;
++        for program_id in changed {
++            let api = program_json(programs[&program_id]).map_err(to_sql_error)?;
++            let api = String::from_utf8(api).expect("JSON is UTF-8");
++            write.execute(params![program_id, schedule.service_id.value() as i64, api])?;
++        }
++        tx.prepare_cached(
++            "DELETE FROM programs WHERE service_id = ?1 \
++             AND program_id NOT IN (SELECT program_id FROM staged)",
++        )?
++        .execute([schedule.service_id.value() as i64])?;
++        tx.execute_batch("DELETE FROM staged")?;
++        Ok(())
++    }
++
++    type Variant = fn(&Transaction<'_>, &EpgSchedule) -> rusqlite::Result<()>;
++
++    const VARIANTS: [(&str, Variant); 4] = [
++        ("current", write_programs),
++        ("upsert", upsert),
++        ("replace", replace),
++        ("staging", staging),
++    ];
++
++    fn cpu_ms() -> f64 {
++        let mut time = libc::timespec {
++            tv_sec: 0,
++            tv_nsec: 0,
++        };
++        unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut time) };
++        time.tv_sec as f64 * 1000.0 + time.tv_nsec as f64 / 1e6
++    }
++
++    fn io_bytes(key: &str) -> u64 {
++        let io = std::fs::read_to_string("/proc/self/io").unwrap();
++        let line = io.lines().find(|line| line.starts_with(key)).unwrap();
++        line.split_whitespace().nth(1).unwrap().parse().unwrap()
++    }
++
++    fn checkpoint(path: &Path) {
++        let conn = rusqlite::Connection::open(path).unwrap();
++        let busy: i64 = conn
++            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
++            .unwrap();
++        assert_eq!(busy, 0);
++    }
++
++    // One transaction for each service, as after each collection.
++    async fn save(
++        store: &Store,
++        path: &Path,
++        schedules: &[Arc<EpgSchedule>],
++        variant: Variant,
++    ) -> [f64; 9] {
++        let (mut wall, mut max_wall, mut rust, mut sqlite) = (0.0, 0.0f64, 0, 0);
++        checkpoint(path);
++        unsafe { libc::sync() };
++        let bytes = io_bytes("wchar:");
++        let disk = io_bytes("write_bytes:");
++        let cpu = cpu_ms();
++        for schedule in schedules {
++            let schedule = schedule.clone();
++            let rust_before = CURRENT.load(SeqCst);
++            PEAK.store(rust_before, SeqCst);
++            let sqlite_before = unsafe {
++                rusqlite::ffi::sqlite3_memory_highwater(1);
++                rusqlite::ffi::sqlite3_memory_used()
++            };
++            let started = Instant::now();
++            store
++                .db
++                .write(move |tx| variant(tx, &schedule))
++                .await
++                .unwrap();
++            let elapsed = started.elapsed().as_secs_f64() * 1000.0;
++            wall += elapsed;
++            max_wall = max_wall.max(elapsed);
++            rust = rust.max(PEAK.load(SeqCst).saturating_sub(rust_before));
++            let highwater = unsafe { rusqlite::ffi::sqlite3_memory_highwater(0) };
++            sqlite = sqlite.max(highwater - sqlite_before);
++        }
++        let cpu = cpu_ms() - cpu;
++        let logical = io_bytes("wchar:") - bytes;
++        let started = Instant::now();
++        checkpoint(path);
++        let checkpoint_ms = started.elapsed().as_secs_f64() * 1000.0;
++        unsafe { libc::sync() };
++        [
++            wall,
++            cpu,
++            max_wall,
++            rust as f64 / 1024.0,
++            sqlite as f64 / 1024.0,
++            logical as f64 / 1024.0,
++            (io_bytes("wchar:") - bytes) as f64 / 1024.0,
++            (io_bytes("write_bytes:") - disk) as f64 / 1024.0,
++            checkpoint_ms,
++        ]
++    }
++
++    async fn dump(store: &Store) -> Vec<(i64, i64, i64, String, String)> {
++        store
++            .db
++            .read(|tx| {
++                tx.prepare(
++                    "SELECT program_id, service_id, seq, data, api FROM programs \
++                     ORDER BY program_id",
++                )?
++                .query_map([], |row| {
++                    Ok((
++                        row.get(0)?,
++                        row.get(1)?,
++                        row.get(2)?,
++                        row.get(3)?,
++                        row.get(4)?,
++                    ))
++                })?
++                .collect()
++            })
++            .await
++            .unwrap()
++    }
++
++    fn changed(
++        source: &[Arc<EpgSchedule>],
++        change: impl Fn(&mut IndexMap<Eid, EpgProgram>),
++    ) -> Vec<Arc<EpgSchedule>> {
++        source
++            .iter()
++            .map(|schedule| {
++                let mut schedule = schedule.clone();
++                change(Arc::make_mut(&mut Arc::make_mut(&mut schedule).programs));
++                schedule
++            })
++            .collect()
++    }
++
++    fn rename(programs: &mut IndexMap<Eid, EpgProgram>, every: usize) {
++        for program in programs.values_mut().step_by(every) {
++            program.name = Some(format!("{}!", program.name.as_deref().unwrap_or("")));
++        }
++    }
++
++    fn two_audios(programs: &mut IndexMap<Eid, EpgProgram>) {
++        for program in programs.values_mut() {
++            if let Some((&tag, audio)) = program.audios.iter().next() {
++                let mut second = audio.clone();
++                second.component_tag = tag + 1;
++                second.main_component_flag = false;
++                program.audios.insert(tag + 1, second);
++            }
++        }
++    }
++
++    // New maps, as those of the programs which are made from the sections again.
++    fn rebuilt(schedules: Vec<Arc<EpgSchedule>>) -> Vec<Arc<EpgSchedule>> {
++        changed(&schedules, |programs| {
++            for program in programs.values_mut() {
++                program.audios = program
++                    .audios
++                    .iter()
++                    .map(|(&tag, audio)| (tag, audio.clone()))
++                    .collect();
++            }
++        })
++    }
++
++    // The order of the audios is not significant.
++    fn normalized(
++        rows: Vec<(i64, i64, i64, String, String)>,
++    ) -> Vec<(i64, i64, i64, serde_json::Value)> {
++        rows.into_iter()
++            .map(|(id, service_id, seq, data, _)| {
++                (id, service_id, seq, serde_json::from_str(&data).unwrap())
++            })
++            .collect()
++    }
++
++    #[test_log::test(tokio::test)]
++    #[ignore]
++    async fn bench_import() {
++        let config = crate::config::Config::default().epg.sqlite;
++        let temp_dir = tempfile::TempDir::new().unwrap();
++        let path = std::env::var("EPG_DB").unwrap();
++        let copy = temp_dir.path().join("source.sqlite3");
++        std::fs::copy(path, &copy).unwrap();
++        let source_store = Store::open(&copy, &config).unwrap();
++        let service_ids: Vec<ServiceId> = source_store
++            .db
++            .read(|tx| {
++                tx.prepare("SELECT DISTINCT service_id FROM segments ORDER BY service_id")?
++                    .query_map([], |row| Ok(ServiceId::from(row.get::<_, i64>(0)? as u64)))?
++                    .collect()
++            })
++            .await
++            .unwrap();
++        let mut source = vec![];
++        for &service_id in service_ids.iter() {
++            let mut schedule = source_store.load(service_id).await.unwrap();
++            schedule.update_start_index(chrono_jst::Jst::today());
++            schedule.collect_programs();
++            source.push(Arc::new(schedule));
++        }
++        let programs: usize = source.iter().map(|s| s.programs.len()).sum();
++        println!("services={} programs={programs}", source.len());
++
++        let single = source.clone();
++        let double = changed(&source, two_audios);
++        for scenario in [
++            "noop",
++            "noop-2audios",
++            "change-1%-2audios",
++            "add-1%",
++            "delete-1%",
++            "empty-one-service",
++            "empty-all",
++        ] {
++            let source = if scenario.contains("2audios") {
++                &double
++            } else {
++                &single
++            };
++            // The saved programs of "add-1%" lack those which are added.
++            let saved = if scenario == "add-1%" {
++                changed(source, |programs| {
++                    let mut n = 0;
++                    programs.retain(|_, _| {
++                        n += 1;
++                        n % 100 != 1
++                    })
++                })
++            } else {
++                source.clone()
++            };
++            let schedules = match scenario {
++                "change-1%-2audios" => changed(source, |programs| rename(programs, 100)),
++                "delete-1%" => changed(source, |programs| {
++                    let mut n = 0;
++                    programs.retain(|_, _| {
++                        n += 1;
++                        n % 100 != 1
++                    })
++                }),
++                "empty-one-service" => {
++                    let mut schedules = source.clone();
++                    let mut first = (*schedules[0]).clone();
++                    first.programs = Arc::new(IndexMap::new());
++                    schedules[0] = Arc::new(first);
++                    schedules
++                }
++                "empty-all" => changed(source, |programs| programs.clear()),
++                _ => source.clone(),
++            };
++            let mut expected = None;
++            let mut results = vec![vec![]; VARIANTS.len()];
++            for run in 0..7 {
++                for i in 0..VARIANTS.len() {
++                    // The order rotates so that none is always first.
++                    let i = (i + run) % VARIANTS.len();
++                    let (name, variant) = VARIANTS[i];
++                    let path = temp_dir
++                        .path()
++                        .join(format!("{scenario}-{name}-{run}.sqlite3"));
++                    let store = Store::open(&path, &config).unwrap();
++                    save(&store, &path, &saved, write_programs).await;
++                    results[i]
++                        .push(save(&store, &path, &rebuilt(schedules.clone()), variant).await);
++                    // Checked after every trial.
++                    let dumped = normalized(dump(&store).await);
++                    match expected {
++                        Some(ref expected) => {
++                            assert!(*expected == dumped, "{scenario} {name} {run}")
++                        }
++                        None => expected = Some(dumped),
++                    }
++                    drop(store);
++                    for suffix in ["", "-wal", "-shm"] {
++                        let mut file = path.clone().into_os_string();
++                        file.push(suffix);
++                        let _ = std::fs::remove_file(file);
++                    }
++                }
++            }
++            for ((name, _), runs) in VARIANTS.iter().zip(results) {
++                let largest = |i: usize| runs.iter().map(|run| run[i]).fold(0.0, f64::max);
++                let median = |i: usize| {
++                    let mut values: Vec<f64> = runs.iter().map(|run| run[i]).collect();
++                    values.sort_by(f64::total_cmp);
++                    values[values.len() / 2]
++                };
++                println!(
++                    "{{\"variant\": \"{name}\", \"scenario\": \"{scenario}\", \
++                     \"wall_ms\": {:.1}, \"cpu_ms\": {:.1}, \
++                     \"max_transaction_ms_of_all\": {:.2}, \
++                     \"rust_peak_kib\": {:.0}, \"written_kib\": {:.0}, \
++                     \"written_with_checkpoint_kib\": {:.0}, \"disk_kib\": {:.0}, \
++                     \"checkpoint_ms\": {:.1}, \"trials\": {}}}",
++                    median(0),
++                    median(1),
++                    largest(2),
++                    median(3),
++                    median(5),
++                    median(6),
++                    median(7),
++                    median(8),
++                    runs.len(),
++                );
++            }
++        }
++    }
++}
